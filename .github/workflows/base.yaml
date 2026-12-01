@@ -100,7 +100,7 @@ jobs:
       - prepare
     steps:
       - uses: gardener/cc-utils/.github/actions/trusted-checkout@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.26"
       - name: tidy
@@ -148,7 +148,7 @@ jobs:
             run: make test-integration
     steps:
       - uses: gardener/cc-utils/.github/actions/trusted-checkout@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.26"
       - name: run-tests
@@ -185,4 +185,4 @@ jobs:
       run: |
         make sast-report
         make --directory=druidctl sast-report
-      go-version: "1.26"
+      go-version-file: go.mod
