@@ -13,6 +13,7 @@
   rebaseWhen: 'conflicted',
   separateMinorPatch: true,
   automerge: false,
+  ignorePaths: [],
   packageRules: [
     {
       matchDatasources: ['go'],
@@ -60,4 +61,20 @@
   kubernetes: {
     managerFilePatterns: ['/^hack/e2e-test/infrastructure/.+\\.ya?ml$/'],
   },
+  customManagers: [
+    {
+      customType: 'regex',
+      managerFilePatterns: [
+        '/^hack/kind-up\\.sh$/',
+        '/^test/e2e/testenv/testenv\\.go$/',
+      ],
+      matchStringsStrategy: 'recursive',
+      matchStrings: [
+        "(?:#|//) renovate: datasource=docker\\r?\\n[^\\r\\n]+",
+        "(?<depName>[^\\s\"'=@]+):(?<currentValue>[^\\s\"'@]+)(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?",
+      ],
+      datasourceTemplate: 'docker',
+      autoReplaceStringTemplate: '{{{depName}}}:{{{newValue}}}{{#if newDigest}}@{{{newDigest}}}{{/if}}',
+    },
+  ],
 }
