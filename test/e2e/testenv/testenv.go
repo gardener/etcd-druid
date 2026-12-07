@@ -54,6 +54,9 @@ import (
 )
 
 const (
+	// renovate: datasource=docker
+	curlImage = "alpine/curl:latest@sha256:91a7824b64da1ce69c5461e1549fb3cbb04fba2e2367869114eca65ddc8c74ee"
+
 	defaultPollingInterval       = 2 * time.Second
 	jobNameZeroDowntimeValidator = "zero-downtime-validator"
 	jobNameEtcdLoader            = "etcd-loader"
@@ -435,7 +438,7 @@ func (t *TestEnvironment) CorruptEtcdMemberData(g *WithT, etcd *druidv1alpha1.Et
 		current.Spec.EphemeralContainers = append(current.Spec.EphemeralContainers, corev1.EphemeralContainer{
 			EphemeralContainerCommon: corev1.EphemeralContainerCommon{
 				Name:            "corrupt-data",
-				Image:           "alpine/curl",
+				Image:           curlImage,
 				ImagePullPolicy: corev1.PullIfNotPresent,
 				Command:         []string{"/bin/sh", "-c", fmt.Sprintf("rm -rf %s/new.etcd/member", common.VolumeMountPathEtcdData)},
 				VolumeMounts:    []corev1.VolumeMount{*dataVolumeMount},
@@ -673,7 +676,7 @@ func getZeroDowntimeValidatorJob(namespace, etcdClientServiceName string, etcdCl
 					Containers: []corev1.Container{
 						{
 							Name:            "validator",
-							Image:           "alpine/curl",
+							Image:           curlImage,
 							ImagePullPolicy: corev1.PullIfNotPresent,
 							Command:         []string{"/bin/sh", "-c"},
 							Args:            []string{getHealthCheckScript(etcdClientServiceName, etcdClientServicePort)},
@@ -778,7 +781,7 @@ func getEtcdLoaderJob(g *WithT, namespace, etcdClientServiceName string, etcdCli
 					Containers: []corev1.Container{
 						{
 							Name:            "loader",
-							Image:           "alpine/curl",
+							Image:           curlImage,
 							ImagePullPolicy: corev1.PullIfNotPresent,
 							Command:         []string{"/bin/sh", "-c"},
 							Args:            []string{getEtcdLoaderScript(numKeys, valueSizeBytes, etcdClientServiceName, etcdClientServicePort)},
@@ -885,7 +888,7 @@ func getSnapshotterJob(g *WithT, etcd *druidv1alpha1.Etcd, snapshotType string) 
 					Containers: []corev1.Container{
 						{
 							Name:            "curl",
-							Image:           "alpine/curl",
+							Image:           curlImage,
 							ImagePullPolicy: corev1.PullIfNotPresent,
 							Command:         []string{"/bin/sh", "-c"},
 							Args: []string{

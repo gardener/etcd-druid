@@ -10,10 +10,16 @@ on:
         description: |
           the mode to use. either `snapshot` or `release`. Will affect effective version, as well
           as target-oci-registry.
+    secrets:
+      dockerhub-auth-token:
+        required: false
+        description: Read-only Docker Hub credential for pulling base images.
+
+permissions: {}
 
 jobs:
   prepare:
-    uses: gardener/cc-utils/.github/workflows/prepare.yaml@v1
+    uses: gardener/cc-utils/.github/workflows/prepare.yaml@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
     with:
       mode: ${{ inputs.mode }}
     permissions:
@@ -30,8 +36,9 @@ jobs:
       contents: read
       packages: write
       id-token: write
-    secrets: inherit
-    uses: gardener/cc-utils/.github/workflows/oci-ocm.yaml@v1
+    secrets:
+      dockerhub-auth-token: ${{ secrets.dockerhub-auth-token }}
+    uses: gardener/cc-utils/.github/workflows/oci-ocm.yaml@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
     strategy:
       matrix:
         args:
@@ -55,7 +62,7 @@ jobs:
       oci-repository: ${{ matrix.args.oci-repository }}
       oci-platforms: linux/amd64,linux/arm64
       ocm-labels: ${{ toJSON(matrix.args.ocm-labels) }}
-      extra-tags: latest
+      extra-tags: ${{ (inputs.mode == 'release' || (github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch))) && 'latest' || '' }}
 
   helmcharts:
     name: Build Helmcharts
@@ -66,7 +73,7 @@ jobs:
       contents: read
       packages: write
       id-token: write
-    uses: gardener/cc-utils/.github/workflows/helmchart-ocm.yaml@v1
+    uses: gardener/cc-utils/.github/workflows/helmchart-ocm.yaml@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
     strategy:
       matrix:
         args:
@@ -92,8 +99,8 @@ jobs:
     needs:
       - prepare
     steps:
-      - uses: gardener/cc-utils/.github/actions/trusted-checkout@v1
-      - uses: actions/setup-go@v5
+      - uses: gardener/cc-utils/.github/actions/trusted-checkout@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.26"
       - name: tidy
@@ -140,8 +147,8 @@ jobs:
           - name: test-integration
             run: make test-integration
     steps:
-      - uses: gardener/cc-utils/.github/actions/trusted-checkout@v1
-      - uses: actions/setup-go@v5
+      - uses: gardener/cc-utils/.github/actions/trusted-checkout@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.26"
       - name: run-tests
@@ -152,7 +159,7 @@ jobs:
           ${{ matrix.args.run }} |& tee /tmp/blobs.d/test-log.txt
           tar czf /tmp/blobs.d/test-log.tar.gz -C /tmp/blobs.d test-log.txt
       - name: add-test-results-to-component-descriptor
-        uses: gardener/cc-utils/.github/actions/export-ocm-fragments@v1
+        uses: gardener/cc-utils/.github/actions/export-ocm-fragments@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
         with:
           blobs-directory: /tmp/blobs.d
           ocm-resources: |
@@ -168,7 +175,7 @@ jobs:
                   value:
                     - test
   sast-lint:
-    uses: gardener/cc-utils/.github/workflows/sastlint-ocm.yaml@v1
+    uses: gardener/cc-utils/.github/workflows/sastlint-ocm.yaml@00522ef3e8504bc7be46394a239a390f112336f6 # 1.2883.0
     permissions:
       contents: read
     needs:
@@ -178,4 +185,4 @@ jobs:
       run: |
         make sast-report
         make --directory=druidctl sast-report
-      go-version: "1.26"
+      go-version-file: go.mod
