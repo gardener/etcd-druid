@@ -25,6 +25,13 @@
   ignorePaths: [],
   packageRules: [
     {
+      matchManagers: ['pip_requirements'],
+      groupName: 'Python dependencies',
+      separateMajorMinor: false,
+      separateMinorPatch: false,
+      dependencyDashboardApproval: true,
+    },
+    {
       matchDatasources: ['custom.aws-emulator-lts'],
       versioning: 'regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-(?<build>\\d+)$',
     },
