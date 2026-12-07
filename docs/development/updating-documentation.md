@@ -18,17 +18,15 @@ python -m venv venv
 source venv/bin/activate
 ```
 
-* In the virtual environment install the packages.
+* In the virtual environment, install the documentation dependencies from the repository root.
 
 ```bash
-(venv) > pip install mkdocs-material
-(venv) > pip install pymdown-extensions
-(venv) > pip install mkdocs-glightbox
-(venv) > pip install mkdocs-pymdownx-material-extras
+(venv) > python -m pip install -r docs/requirements.txt
 ```
 
 !!! note
-    Complete list of packages installed should be in sync with [Github Actions Configuration](https://github.com/gardener/etcd-druid/blob/master/.github/workflows/publish-docs.yml#L23-L27).
+    The documentation workflow installs the same versions from [requirements.txt](../requirements.txt).
+
 * Serve the documentation
 
 ```bash
@@ -41,7 +39,7 @@ You can now view the rendered documentation at `localhost:8000`. Any changes tha
 All documentation _should_ be in `markdown` _only_. Ensure that you take care of the following:
 
 * The [index.md](https://github.com/gardener/etcd-druid/blob/master/docs/index.md) is the home page for the documentation rendered as Github Pages. Please do not remove this file.
-* If you are using a new feature (that is not already used) by `Mkdocs` then ensure that it is properly configured in [mkdocs.yml](https://github.com/gardener/etcd-druid/blob/master/mkdocs.yml). Additionally, if new plugins or Markdown extensions are used, make sure that you update the [Github Actions Configuration](https://github.com/gardener/etcd-druid/blob/master/.github/workflows/publish-docs.yml#L23-L27) accordingly.
+* If you are using a new feature (that is not already used) by `Mkdocs` then ensure that it is properly configured in [mkdocs.yml](https://github.com/gardener/etcd-druid/blob/master/mkdocs.yml). Additionally, if new plugins or Markdown extensions are used, add their pinned dependencies to [requirements.txt](../requirements.txt).
 * If new files are being added and you wish to show these files in Github Pages then ensure that you have added them under appropriate sections in the [navigation](https://github.com/gardener/etcd-druid/blob/master/mkdocs.yml#L70) section of `mkdocs.yml`.
 * If you are linking to any file outside the [docs](https://github.com/gardener/etcd-druid/tree/master/docs) directory then relative links will not work on Github Pages. Please get the `https` link to the file or section of the file that you wish to link.
 
