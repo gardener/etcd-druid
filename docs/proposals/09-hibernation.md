@@ -19,7 +19,7 @@ This proposal introduces a declarative hibernation API on the `Etcd` resource, a
 
 ## Terminology
 
-- **Hibernation:** Intentionally stopping an etcd cluster to reduce resource consumption, while preserving the configuration and state required by the configured hibernation policy for later wake-up.
+- **Hibernation:** Intentionally stopping an etcd cluster to reduce resource consumption, while preserving the configuration and state required by the selected hibernation policy for later wake-up.
 - **Wake-up:** Bringing a hibernated etcd cluster back to operational state at its configured replica count, by reusing retained data volumes or restoring from backup.
 - **Scale-to-zero:** Reducing the desired replica count of a managed StatefulSet to zero. The operation completes only after all its etcd pods have terminated.
 - **Full snapshot:** A consistent point-in-time snapshot of the etcd database, persisted to the configured backup store by `etcd-backup-restore`.
@@ -420,6 +420,50 @@ The following metrics will be introduced, following the convention of the existi
   Labels:
   - `etcd_namespace` — namespace of the target `Etcd` resource.
   - `direction` — one of `hibernate`, `wakeup`.
+
+## Alternatives
+
+### An `acceptDataLoss` flag to permit volume deletion without a snapshot
+
+An earlier design added an `acceptDataLoss` boolean to `HibernationPolicy` that
+would allow `pvcRetentionPolicy: Delete` to proceed without a guaranteed full
+snapshot. This was rejected for two reasons:
+
+- It conflated two concerns that the `fullSnapshot.policy` enum already
+  expresses. `BestEffort` already permits proceeding when a snapshot attempt
+  fails, so `acceptDataLoss: false` combined with `fullSnapshot.policy: BestEffort`
+  was contradictory, and the field's interaction with the policy enum produced an
+  unclean API with overlapping meanings.
+- The safety concern it tried to address is better handled structurally. Rather
+  than a flag that relaxes the guarantee, the accepted design makes
+  `pvcRetentionPolicy: Delete` valid only with `fullSnapshot.policy: Required`, so
+  volumes are never deleted without a guaranteed snapshot to restore from. There
+  is no relaxation flag to misconfigure.
+
+The risk tolerance an operator wants is therefore expressed entirely through
+`fullSnapshot.policy` (`None`, `BestEffort`, `Required`) in combination with
+`pvcRetentionPolicy`, as described in [Valid policy combinations and validation](#valid-policy-combinations-and-validation).
+
+### An `ephemeral` cluster flag to allow data loss on hibernation
+
+A related alternative considered an `ephemeral` field on the `Etcd` resource,
+marking clusters whose data is not of lasting value (for example a
+Gardener etcd-events cluster, which has no backup store configured). The flag
+would have re-enabled the `Delete + None` and `Delete + BestEffort` combinations
+for such clusters, letting them reclaim both compute and storage without a
+backup.
+
+This was rejected because it reintroduces the data-loss combinations that the
+policy matrix deliberately forbids, and because the underlying use case is not
+hibernation. Hibernation is defined as preserving the cluster's state so it can
+be restored on wake-up; a cluster whose data is intentionally discarded is not
+being hibernated and woken, it is being destroyed and rebuilt. That intent is
+expressed directly by the existing resource lifecycle: the consumer deletes the
+`Etcd` resource — which tears down the cluster and its volumes — and creates a
+new `Etcd` resource when the cluster is needed again, starting from an empty
+database. This is clearer than modelling the same outcome as a hibernation policy
+that happens to discard all data, and it keeps the hibernation API's guarantee
+unconditional: a hibernated cluster can always be woken with its data intact.
 
 ## References
 
