@@ -324,7 +324,8 @@ func (h *handler) Execute(ctx context.Context) taskhandler.Result {
 		var result *taskhandler.Result
 		// Re-fetch Etcd before steps that patch its annotations or read its current status, to
 		// avoid stale-object conflicts.
-		if step == stepReenableReconciliation || step == stepWaitEtcdReady || step == stepReenableComponentProtect {
+		if step == stepSuspendReconciliation || step == stepDisableComponentProtect ||
+			step == stepReenableReconciliation || step == stepWaitEtcdReady || step == stepReenableComponentProtect {
 			var r *taskhandler.Result
 			etcd, r = handlerutils.GetEtcd(ctx, h.k8sClient, h.etcdReference, druidv1alpha1.LastOperationTypeExecution)
 			if r != nil {
@@ -462,7 +463,7 @@ func (h *handler) Execute(ctx context.Context) taskhandler.Result {
 				func() error { return h.enableReconciliation(ctx, etcd) })
 
 		case stepWaitEtcdReady:
-			if !areAllMembersReady(etcd) {
+			if !allMembersReadyAtFullSize(etcd) {
 				if timedOut, elapsed := h.isWaitTimedOut(task, h.etcdReadyTimeout()); timedOut {
 					return taskhandler.Result{
 						Description: fmt.Sprintf("Timed out waiting for all etcd cluster members to become ready after %s", elapsed.Round(time.Second)),
@@ -511,7 +512,14 @@ func (h *handler) Execute(ctx context.Context) taskhandler.Result {
 func (h *handler) Cleanup(ctx context.Context) taskhandler.Result {
 	etcd, errResult := handlerutils.GetEtcd(ctx, h.k8sClient, h.etcdReference, druidv1alpha1.LastOperationTypeCleanup)
 	if errResult != nil {
-		if errResult.Error != nil {
+		// GetEtcd sets Requeue=false only for a genuine NotFound; a transient error
+		// (Requeue=true) must be propagated so cleanup is retried rather than silently
+		// skipped. Skipping on a transient error would leave the recovery annotations in
+		// place and permanently lock the operator out of the Etcd. Note: branching on
+		// errResult.Error is not viable here because GetEtcd populates Error for both the
+		// NotFound and transient cases, and DruidError does not implement Unwrap (so
+		// apierrors.IsNotFound cannot see through the wrapped cause).
+		if !errResult.Requeue {
 			return taskhandler.Result{
 				Description: "Etcd object not found during cleanup; skipping annotation removal",
 			}
@@ -539,6 +547,10 @@ func (h *handler) Cleanup(ctx context.Context) taskhandler.Result {
 	}
 	return taskhandler.Result{
 		Description: "Cleanup completed: recovery annotations removed from Etcd resource",
+		// Note: the etcd ConfigMap is not explicitly restored here. If the task failed after
+		// stepPatchConfigMap mutated the ConfigMap to single-member configuration, etcd-druid's
+		// configmap reconciler will rebuild it to the full multi-member configuration once the
+		// SuspendEtcdSpecReconcileAnnotation is removed above.
 	}
 }
 
@@ -603,8 +615,9 @@ func (h *handler) ensureWaitStartAnnotation(ctx context.Context, task *druidv1al
 }
 
 // isWaitTimedOut returns true if more than timeout has elapsed since the wait-start annotation
-// was written, along with the elapsed duration. Returns false if the annotation is absent or
-// cannot be parsed (treated as not yet timed out).
+// was written, along with the elapsed duration. Returns false if the annotation is absent.
+// If the annotation value is corrupt (not valid RFC3339), it is deleted from the in-memory
+// object so that ensureWaitStartAnnotation will write a fresh timestamp on the next reconcile.
 func (h *handler) isWaitTimedOut(task *druidv1alpha1.EtcdOpsTask, timeout time.Duration) (bool, time.Duration) {
 	val, ok := task.Annotations[recoveryWaitStartAnnotation]
 	if !ok {
@@ -612,6 +625,9 @@ func (h *handler) isWaitTimedOut(task *druidv1alpha1.EtcdOpsTask, timeout time.D
 	}
 	start, err := time.Parse(time.RFC3339, val)
 	if err != nil {
+		// Corrupt annotation value: remove it so ensureWaitStartAnnotation writes a fresh
+		// timestamp and the timeout clock can start, preventing an indefinite wait.
+		delete(task.Annotations, recoveryWaitStartAnnotation)
 		return false, 0
 	}
 	elapsed := time.Since(start)
@@ -748,8 +764,9 @@ func (h *handler) updateConfigMapForSingleMember(ctx context.Context, etcd *drui
 		return fmt.Errorf("failed to unmarshal etcd config from ConfigMap %s/%s: %w", cm.Namespace, cm.Name, err)
 	}
 
-	member0Name := druidv1alpha1.GetOrdinalPodName(etcd.ObjectMeta, 0)
-	peerSvcName := druidv1alpha1.GetPeerServiceName(etcd.ObjectMeta)
+	member0Name  := druidv1alpha1.GetOrdinalPodName(etcd.ObjectMeta, 0)
+	peerSvcName   := druidv1alpha1.GetPeerServiceName(etcd.ObjectMeta)
+	clientSvcName := druidv1alpha1.GetClientServiceName(etcd.ObjectMeta)
 
 	peerScheme := "http"
 	if etcd.Spec.Etcd.PeerUrlTLS != nil {
@@ -763,8 +780,8 @@ func (h *handler) updateConfigMapForSingleMember(ctx context.Context, etcd *drui
 	}
 	clientPort := clientPortOrDefault(etcd)
 
-	member0PeerURL := fmt.Sprintf("%s://%s.%s.%s.svc:%d", peerScheme, member0Name, peerSvcName, etcd.Namespace, peerPort)
-	member0ClientURL := fmt.Sprintf("%s://%s.%s.%s.svc:%d", clientScheme, member0Name, peerSvcName, etcd.Namespace, clientPort)
+	member0PeerURL   := fmt.Sprintf("%s://%s.%s.%s.svc:%d", peerScheme, member0Name, peerSvcName, etcd.Namespace, peerPort)
+	member0ClientURL := fmt.Sprintf("%s://%s.%s.%s.svc:%d", clientScheme, member0Name, clientSvcName, etcd.Namespace, clientPort)
 
 	etcdConfig["initial-cluster"] = fmt.Sprintf("%s=%s", member0Name, member0PeerURL)
 	etcdConfig["initial-cluster-state"] = "new"
@@ -809,6 +826,18 @@ func areAllMembersReady(etcd *druidv1alpha1.Etcd) bool {
 		}
 	}
 	return false
+}
+
+// allMembersReadyAtFullSize returns true only when the etcd reports the AllMembersReady
+// condition True AND the observed member count matches the desired replica count. The
+// member-count gate guards against a stale AllMembersReady=True condition left over from
+// before quorum loss: right after reconciliation is re-enabled, druid has not yet scaled
+// back out, so len(Members) will still be the single recovered member until the new
+// members re-register. Without this gate, recovery could be declared complete on a cluster
+// that is still a single member.
+func allMembersReadyAtFullSize(etcd *druidv1alpha1.Etcd) bool {
+	return areAllMembersReady(etcd) &&
+		int32(len(etcd.Status.Members)) == etcd.Spec.Replicas
 }
 
 // backupReadyStatus returns the status of the BackupReady condition on the etcd, and a

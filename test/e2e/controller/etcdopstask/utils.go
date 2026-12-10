@@ -28,6 +28,7 @@ const (
 	// cluster in the etcdopstask tests. 3-replica clusters start more slowly under KIND load
 	// than the single-replica clusters, so a longer timeout is needed.
 	timeoutEtcdCreation3Member = 10 * time.Minute
+	// timeoutQuorumLostCondition is the upper bound for the etcd Ready condition
 	// to transition to False/QuorumLost after member pods have been deleted.
 	timeoutQuorumLostCondition = 3 * time.Minute
 	// timeoutRecoveryTaskCompletion is the upper bound for the RecoverFromQuorumLoss task to
@@ -58,15 +59,5 @@ func newOnDemandSnapshotTask(name, namespace, etcdName string, snapshotType drui
 		WithOnDemandSnapshotConfig(&druidv1alpha1.OnDemandSnapshotConfig{
 			Type: snapshotType,
 		}).
-		Build()
-}
-
-// newRecoverFromQuorumLossTask returns an EtcdOpsTask for quorum-loss recovery with the
-// package's default TTL and the given config.
-func newRecoverFromQuorumLossTask(name, namespace, etcdName string, cfg *druidv1alpha1.RecoverFromQuorumLossConfig) *druidv1alpha1.EtcdOpsTask {
-	return testutils.EtcdOpsTaskBuilderWithoutDefaults(name, namespace).
-		WithEtcdName(etcdName).
-		WithTTLSecondsAfterFinished(defaultOpsTaskTTLSeconds).
-		WithRecoverFromQuorumLossConfig(cfg).
 		Build()
 }

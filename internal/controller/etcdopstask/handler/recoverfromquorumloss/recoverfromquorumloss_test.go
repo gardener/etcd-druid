@@ -21,6 +21,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
@@ -84,6 +85,22 @@ func createEtcd(name, namespace string, replicas int32, ready bool, withPeerTLS 
 		}
 	}
 	return etcd
+}
+
+// buildMemberStatuses returns a slice of Ready EtcdMemberStatus entries of length count,
+// mirroring the status the etcd controller would report once all members have re-registered
+// after a scale-out. The recovery flow's stepWaitEtcdReady gate requires the member count to
+// match the desired replica count, so the success-path tests must populate Status.Members.
+func buildMemberStatuses(etcd *druidv1alpha1.Etcd, count int32) []druidv1alpha1.EtcdMemberStatus {
+	members := make([]druidv1alpha1.EtcdMemberStatus, 0, count)
+	for i := range int(count) {
+		members = append(members, druidv1alpha1.EtcdMemberStatus{
+			Name:   druidv1alpha1.GetOrdinalPodName(etcd.ObjectMeta, i),
+			Status: druidv1alpha1.EtcdMemberStatusReady,
+			Reason: "test",
+		})
+	}
+	return members
 }
 
 // createEtcdWithBackup creates an Etcd resource with a local backup store configured.
@@ -699,16 +716,40 @@ func TestRecoverFromQuorumLossExecute(t *testing.T) {
 			etcdObject: createEtcd(etcdName, namespace, 3, false, false, false),
 			extraObjects: func(etcd *druidv1alpha1.Etcd) []client.Object {
 				cm, _ := buildConfigMapWithEtcdConfig(etcd)
-				// Simulate the etcd controller setting the AllMembersReady condition once all
-				// members are healthy after reconciliation is re-enabled by the recovery flow.
+				// Simulate the etcd controller setting the AllMembersReady condition and
+				// re-registering all members once the cluster is healthy after reconciliation
+				// is re-enabled by the recovery flow. stepWaitEtcdReady requires both.
 				etcd.Status.Conditions = []druidv1alpha1.Condition{
 					{Type: druidv1alpha1.ConditionTypeAllMembersReady, Status: druidv1alpha1.ConditionTrue, Message: "test"},
 				}
+				etcd.Status.Members = buildMemberStatuses(etcd, etcd.Spec.Replicas)
 				return []client.Object{buildStatefulSet(etcd, 0, 0), cm, buildReadyPod(etcd)}
 			},
 			expectedResult: taskhandler.Result{
 				Description: "Recovery from quorum loss completed successfully. All etcd cluster members are ready.",
 				Requeue:     false,
+			},
+			expectErr: false,
+		},
+		{
+			// Guards against declaring recovery complete on a stale AllMembersReady=True
+			// condition left over from before quorum loss: the condition is True but druid
+			// has not yet scaled back out, so len(Members) < Spec.Replicas. The step must
+			// keep waiting rather than report success.
+			name:       "Should keep waiting when AllMembersReady is True but members have not re-registered",
+			etcdObject: createEtcd(etcdName, namespace, 3, false, false, false),
+			extraObjects: func(etcd *druidv1alpha1.Etcd) []client.Object {
+				cm, _ := buildConfigMapWithEtcdConfig(etcd)
+				etcd.Status.Conditions = []druidv1alpha1.Condition{
+					{Type: druidv1alpha1.ConditionTypeAllMembersReady, Status: druidv1alpha1.ConditionTrue, Message: "test"},
+				}
+				// Only the single recovered member has re-registered so far.
+				etcd.Status.Members = buildMemberStatuses(etcd, 1)
+				return []client.Object{buildStatefulSet(etcd, 0, 0), cm, buildReadyPod(etcd)}
+			},
+			expectedResult: taskhandler.Result{
+				Description: "Waiting for all etcd cluster members to become ready",
+				Requeue:     true,
 			},
 			expectErr: false,
 		},
@@ -803,13 +844,15 @@ func TestRecoverFromQuorumLossExecuteStepByStep(t *testing.T) {
 		{step: stepScaleUp, description: "Scaled StatefulSet up to 1 replica"},
 		{step: stepWaitPodReady, description: "Single-member etcd pod is ready"},
 		{step: stepReenableReconciliation, description: "Re-enabled etcd-druid reconciliation", sideEffect: func() {
-			// Simulate the etcd controller setting the AllMembersReady condition once all
-			// members are healthy after reconciliation has been re-enabled.
+			// Simulate the etcd controller setting the AllMembersReady condition and
+			// re-registering all members once the cluster is healthy after reconciliation
+			// has been re-enabled. stepWaitEtcdReady requires both.
 			updatedEtcd := &druidv1alpha1.Etcd{}
 			g.Expect(cl.Get(ctx, types.NamespacedName{Name: etcdName, Namespace: namespace}, updatedEtcd)).To(Succeed())
 			updatedEtcd.Status.Conditions = []druidv1alpha1.Condition{
 				{Type: druidv1alpha1.ConditionTypeAllMembersReady, Status: druidv1alpha1.ConditionTrue, Message: "test"},
 			}
+			updatedEtcd.Status.Members = buildMemberStatuses(updatedEtcd, updatedEtcd.Spec.Replicas)
 			g.Expect(cl.Status().Update(ctx, updatedEtcd)).To(Succeed())
 		}},
 		{step: stepWaitEtcdReady, description: "All etcd cluster members are ready"},
@@ -1025,10 +1068,12 @@ func TestRecoverFromQuorumLossExecuteWithPVCsAndLeases(t *testing.T) {
 	)
 
 	etcd := createEtcdWithBackup(etcdName, namespace, 3, false)
-	// Simulate the etcd controller setting the AllMembersReady condition once all members are healthy.
+	// Simulate the etcd controller setting the AllMembersReady condition and re-registering
+	// all members once the cluster is healthy. stepWaitEtcdReady requires both.
 	etcd.Status.Conditions = []druidv1alpha1.Condition{
 		{Type: druidv1alpha1.ConditionTypeAllMembersReady, Status: druidv1alpha1.ConditionTrue, Message: "test"},
 	}
+	etcd.Status.Members = buildMemberStatuses(etcd, etcd.Spec.Replicas)
 	cm, err := buildConfigMapWithEtcdConfig(etcd)
 	g.Expect(err).To(BeNil())
 
@@ -1141,6 +1186,38 @@ func TestRecoverFromQuorumLossCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRecoverFromQuorumLossCleanupTransientGetError verifies that a transient (non-NotFound)
+// error while fetching the Etcd during Cleanup is propagated as a requeue, rather than being
+// misreported as "Etcd not found" and skipping annotation removal. Skipping on a transient
+// error would leave the recovery annotations in place and permanently lock the operator out
+// of the Etcd.
+func TestRecoverFromQuorumLossCleanupTransientGetError(t *testing.T) {
+	g := NewGomegaWithT(t)
+	const (
+		etcdName  = "test-etcd"
+		namespace = "test-ns"
+	)
+	etcd := createEtcd(etcdName, namespace, 3, false, false, false)
+	etcd.Annotations = map[string]string{
+		druidv1alpha1.SuspendEtcdSpecReconcileAnnotation:       "true",
+		druidv1alpha1.DisableEtcdComponentProtectionAnnotation: "true",
+	}
+	cl := utils.NewTestClientBuilder().
+		WithScheme(kubernetes.Scheme).
+		WithObjects(etcd).
+		RecordErrorForObjects(utils.ClientMethodGet, apierrors.NewInternalError(fmt.Errorf("apiserver unavailable")),
+			client.ObjectKeyFromObject(etcd)).
+		Build()
+	task := buildEtcdOpsTask(etcdName, namespace, nil)
+	taskHandler, err := New(cl, task, nil)
+	g.Expect(err).To(BeNil())
+
+	cleanupResult := taskHandler.Cleanup(context.Background())
+	g.Expect(cleanupResult.Requeue).To(BeTrue(), "transient Get error must requeue, not skip cleanup")
+	g.Expect(cleanupResult.Error).ToNot(BeNil())
+	g.Expect(cleanupResult.Description).ToNot(Equal("Etcd object not found during cleanup; skipping annotation removal"))
 }
 
 // TestSuspendReconciliation tests the suspendReconciliation method.
@@ -1536,12 +1613,13 @@ func TestUpdateConfigMapForSingleMember(t *testing.T) {
 			if tc.withClientTLS {
 				clientScheme = "https"
 			}
-			peerSvcName := druidv1alpha1.GetPeerServiceName(etcd.ObjectMeta)
+			peerSvcName   := druidv1alpha1.GetPeerServiceName(etcd.ObjectMeta)
+			clientSvcName := druidv1alpha1.GetClientServiceName(etcd.ObjectMeta)
 			member0 := druidv1alpha1.GetOrdinalPodName(etcd.ObjectMeta, 0)
 			expectedPeerURL := fmt.Sprintf("%s://%s.%s.%s.svc:%d",
 				peerScheme, member0, peerSvcName, namespace, common.DefaultPortEtcdPeer)
 			expectedClientURL := fmt.Sprintf("%s://%s.%s.%s.svc:%d",
-				clientScheme, member0, peerSvcName, namespace, druidapicommon.DefaultPortEtcdClient)
+				clientScheme, member0, clientSvcName, namespace, druidapicommon.DefaultPortEtcdClient)
 
 			g.Expect(etcdConfig["initial-cluster"]).To(Equal(fmt.Sprintf("%s=%s", member0, expectedPeerURL)))
 			g.Expect(etcdConfig["initial-cluster-state"]).To(Equal("new"))
