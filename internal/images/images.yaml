@@ -4,13 +4,13 @@ images:
     name: 'etcd-wrapper'
   sourceRepository: github.com/gardener/etcd-wrapper
   repository: europe-docker.pkg.dev/gardener-project/public/gardener/etcd-wrapper
-  tag: "v0.8.5"
+  tag: "v0.6.2"
 - name: etcd-wrapper-next
   resourceId:
     name: 'etcd-wrapper'
   sourceRepository: github.com/gardener/etcd-wrapper
   repository: europe-docker.pkg.dev/gardener-project/public/gardener/etcd-wrapper
-  tag: "v0.8.4"
+  tag: "v0.8.5"
 - name: etcd-backup-restore
   resourceId:
     name: 'etcdbrctl'
