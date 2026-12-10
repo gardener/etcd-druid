@@ -702,6 +702,16 @@ type EtcdSpec struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=5
 	Volumes []corev1.Volume `json:"volumes,omitempty"`
+
+	// AutomountServiceAccountToken controls whether the service account token
+	// is automatically mounted into the etcd pods.
+	//
+	// When set, this value overrides the operator-level setting
+	// (DisableEtcdServiceAccountAutomount) for this particular Etcd resource.
+	// When unset, the operator-level setting is used.
+	//
+	// +optional
+	AutomountServiceAccountToken *bool `json:"automountServiceAccountToken,omitempty"`
 }
 
 // CrossVersionObjectReference contains enough information to let you identify the referred resource.
