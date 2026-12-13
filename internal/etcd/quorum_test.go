@@ -19,13 +19,44 @@ func TestCanRemoveMemberWithoutLosingQuorum(t *testing.T) {
 		wantErr     bool
 	}{
 		{
-			name: "learner candidate is always removable when quorum is healthy",
+			name: "learner candidate is always removable, even if voters are unhealthy",
 			members: []Member{
-				{ID: 1, Name: "e-0", Role: MemberRoleLeader, Health: MemberHealthHealthy},
-				healthyVoter(2, "e-1"), healthyVoter(3, "e-2"),
+				healthyVoter(1, "e-0"),
+				{ID: 2, Name: "e-1", Role: MemberRoleMember, Health: MemberHealthUnhealthy},
+				{ID: 3, Name: "e-2", Role: MemberRoleMember, Health: MemberHealthUnknown},
 				{ID: 9, Name: "e-3", Role: MemberRoleLearner, Health: MemberHealthHealthy},
 			},
 			candidateID: 9,
+			want:        true,
+		},
+		{
+			name: "3 target + 3 source voters, two source members Unhealthy, remove a healthy source -> 3 of 5 healthy, quorum 3, safe",
+			members: []Member{
+				{ID: 1, Name: "t-0", Role: MemberRoleLeader, Health: MemberHealthHealthy},
+				healthyVoter(2, "t-1"), healthyVoter(3, "t-2"), healthyVoter(4, "s-0"),
+				{ID: 5, Name: "s-1", Role: MemberRoleMember, Health: MemberHealthUnhealthy},
+				{ID: 6, Name: "s-2", Role: MemberRoleMember, Health: MemberHealthUnhealthy},
+			},
+			candidateID: 4,
+			want:        true,
+		},
+		{
+			name: "5 voters all healthy, remove one voter -> 4 remain healthy, quorum 3, safe",
+			members: []Member{
+				{ID: 1, Name: "e-0", Role: MemberRoleLeader, Health: MemberHealthHealthy},
+				healthyVoter(2, "e-1"), healthyVoter(3, "e-2"), healthyVoter(4, "e-3"), healthyVoter(5, "e-4"),
+			},
+			candidateID: 5,
+			want:        true,
+		},
+		{
+			name: "7 voters all healthy -> 6 remain, quorum 4, safe",
+			members: []Member{
+				{ID: 1, Name: "e-0", Role: MemberRoleLeader, Health: MemberHealthHealthy},
+				healthyVoter(2, "e-1"), healthyVoter(3, "e-2"), healthyVoter(4, "e-3"),
+				healthyVoter(5, "e-4"), healthyVoter(6, "e-5"), healthyVoter(7, "e-6"),
+			},
+			candidateID: 7,
 			want:        true,
 		},
 		{
@@ -131,10 +162,11 @@ func TestCanRestartMemberWithoutLosingQuorum(t *testing.T) {
 		wantErr     bool
 	}{
 		{
-			name: "learner candidate is always restartable",
+			name: "learner candidate is always restartable, even if voters are unhealthy",
 			members: []Member{
-				{ID: 1, Name: "e-0", Role: MemberRoleLeader, Health: MemberHealthHealthy},
-				healthyVoter(2, "e-1"), healthyVoter(3, "e-2"),
+				healthyVoter(1, "e-0"),
+				{ID: 2, Name: "e-1", Role: MemberRoleMember, Health: MemberHealthUnhealthy},
+				{ID: 3, Name: "e-2", Role: MemberRoleMember, Health: MemberHealthUnknown},
 				{ID: 9, Name: "e-3", Role: MemberRoleLearner, Health: MemberHealthHealthy},
 			},
 			candidateID: 9,

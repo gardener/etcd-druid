@@ -19,7 +19,7 @@ tolerations: [ ]
 
 topologySpreadConstraints: [ ]
 
-featureGates: { 
+featureGates: {
   UpgradeEtcdVersion: true,
   QuorumAwareUpdates: false
 }
@@ -80,14 +80,14 @@ operatorConfig:
     etcdOpsTask:
       concurrentSyncs: 3
       requeueInterval: 15s
-    ondelete:
+    onDelete:
       concurrentSyncs: 3
   webhooks:
     etcdComponentProtection:
       enabled: false
       exemptServiceAccounts:
         - system:serviceaccount:kube-system:generic-garbage-collector
-  featureGates: { 
+  featureGates: {
     UpgradeEtcdVersion: true,
     QuorumAwareUpdates: false
   }

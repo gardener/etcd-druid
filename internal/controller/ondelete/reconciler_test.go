@@ -6,7 +6,6 @@ package ondelete
 
 import (
 	"context"
-	"maps"
 	"testing"
 
 	druidconfigv1alpha1 "github.com/gardener/etcd-druid/api/config/v1alpha1"
@@ -106,17 +105,22 @@ func TestReconcile_BailsOut(t *testing.T) {
 		},
 	}
 
-	g := NewWithT(t)
 	t.Parallel()
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			objs := tc.buildObjects()
+			g := NewWithT(t)
+			// An outdated, not-ready pod in a healthy cluster would be deleted if the reconcile did not bail out.
+			pod := makeStsPod(testStsName+"-0", testStsNamespace, testRevOld, false)
+			objs := append(tc.buildObjects(), pod,
+				makeStsPod(testStsName+"-1", testStsNamespace, testRevNew, true),
+				makeStsPod(testStsName+"-2", testStsNamespace, testRevNew, true))
 			cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(objs...).Build()
-			r := &Reconciler{client: cl, logger: logr.Discard()}
+			r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: healthyFactory(3)}
 			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: testStsName, Namespace: testStsNamespace}})
 			g.Expect(err).ToNot(HaveOccurred())
 			g.Expect(result.RequeueAfter).To(BeZero())
+			g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})).To(Succeed())
 		})
 	}
 }
@@ -130,12 +134,9 @@ func TestReconcile_DrivesProcedureWhenEligible(t *testing.T) {
 
 	// All three replicas present: p0 is outdated and non-participating (Step 2
 	// target), p1 and p2 are current-revision and participating.
-	p0 := withStsOwner(makeStsPod(testStsName+"-0", testStsNamespace, testRevOld, false), sts)
-	p1 := withStsOwner(makeStsPod(testStsName+"-1", testStsNamespace, testRevNew, true), sts)
-	p2 := withStsOwner(makeStsPod(testStsName+"-2", testStsNamespace, testRevNew, true), sts)
-	for _, p := range []*corev1.Pod{p0, p1, p2} {
-		maps.Copy(p.Labels, sts.Spec.Selector.MatchLabels)
-	}
+	p0 := makeStsPod(testStsName+"-0", testStsNamespace, testRevOld, false)
+	p1 := makeStsPod(testStsName+"-1", testStsNamespace, testRevNew, true)
+	p2 := makeStsPod(testStsName+"-2", testStsNamespace, testRevNew, true)
 	cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(sts, etcd, p0, p1, p2).Build()
 	r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: healthyFactory(3)}
 
@@ -153,10 +154,12 @@ func TestGetOwningEtcd(t *testing.T) {
 		name         string
 		removeOwner  bool
 		etcdPresent  bool
+		etcdUID      types.UID
 		expectedEtcd bool
 	}{
 		{name: "returns nil when no Etcd owner reference is set", removeOwner: true},
 		{name: "returns nil when the owning Etcd does not exist"},
+		{name: "returns nil when an Etcd with the owner's name was recreated with a different UID", etcdPresent: true, etcdUID: "recreated-uid"},
 		{name: "returns the Etcd when the owner exists", etcdPresent: true, expectedEtcd: true},
 	}
 
@@ -170,7 +173,11 @@ func TestGetOwningEtcd(t *testing.T) {
 			}
 			objs := []client.Object{sts}
 			if tc.etcdPresent {
-				objs = append(objs, etcdFixture())
+				etcd := etcdFixture()
+				if tc.etcdUID != "" {
+					etcd.UID = tc.etcdUID
+				}
+				objs = append(objs, etcd)
 			}
 			cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(objs...).Build()
 			r := &Reconciler{client: cl, logger: logr.Discard()}

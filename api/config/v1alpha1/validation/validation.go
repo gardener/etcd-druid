@@ -75,6 +75,7 @@ func validateControllerConfiguration(controllerConfig druidconfigv1alpha1.Contro
 	allErrs = append(allErrs, validateCompactionControllerConfiguration(controllerConfig.Compaction, fldPath.Child("compaction"))...)
 	allErrs = append(allErrs, validateEtcdCopyBackupsTaskControllerConfiguration(controllerConfig.EtcdCopyBackupsTask, fldPath.Child("etcdCopyBackupsTask"))...)
 	allErrs = append(allErrs, validateEtcdOpsTaskControllerConfiguration(controllerConfig.EtcdOpsTask, fldPath.Child("etcdOpsTask"))...)
+	allErrs = append(allErrs, validateOnDeleteControllerConfiguration(controllerConfig.OnDelete, fldPath.Child("onDelete"))...)
 	return allErrs
 }
 
@@ -122,6 +123,10 @@ func validateEtcdOpsTaskControllerConfiguration(etcdOpsTaskControllerConfig drui
 
 func validateSecretControllerConfiguration(secretControllerConfig druidconfigv1alpha1.SecretControllerConfiguration, fldPath *field.Path) field.ErrorList {
 	return validateConcurrentSyncs(secretControllerConfig.ConcurrentSyncs, fldPath.Child("concurrentSyncs"))
+}
+
+func validateOnDeleteControllerConfiguration(onDeleteControllerConfig druidconfigv1alpha1.OnDeleteControllerConfiguration, fldPath *field.Path) field.ErrorList {
+	return validateConcurrentSyncs(onDeleteControllerConfig.ConcurrentSyncs, fldPath.Child("concurrentSyncs"))
 }
 
 func validateWebhookConfiguration(webhookConfig druidconfigv1alpha1.WebhookConfiguration, fldPath *field.Path) field.ErrorList {

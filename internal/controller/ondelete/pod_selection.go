@@ -38,8 +38,9 @@ const (
 // memberRolePriority orders roles for deletion among participating (ready or
 // unknown-readiness) pods: a leader is deleted last so its removal, which forces
 // a leader election, happens only after all followers have been updated. The
-// role is best-effort, derived from the live member list; when it cannot be
-// determined a pod is treated as a follower (memberRolePriorityUnknown).
+// role is best-effort, derived from the live member list; a pod without a live
+// member, or with no member list at all, gets memberRolePriorityUnknown and sorts
+// after followers but before the leader.
 type memberRolePriority int
 
 const (
@@ -68,27 +69,28 @@ func selectNextPodForUpdate(etcd *druidv1alpha1.Etcd, outdatedPods []corev1.Pod,
 }
 
 // buildPodUpdateCandidates builds one candidate per outdated pod, resolving each
-// pod's role from the member list by etcd member name.
+// pod's role and live health from the member list by etcd member name.
 func buildPodUpdateCandidates(etcd *druidv1alpha1.Etcd, outdatedPods []corev1.Pod, members etcdmember.Members) []podUpdateCandidate {
-	rolesByMemberName := make(map[string]memberRolePriority, len(members))
+	membersByName := make(map[string]etcdmember.Member, len(members))
 	for _, member := range members {
-		rolesByMemberName[member.Name] = rolePriorityOf(member.Role)
+		membersByName[member.Name] = member
 	}
 	candidates := make([]podUpdateCandidate, 0, len(outdatedPods))
 	for i := range outdatedPods {
 		pod := &outdatedPods[i]
-		memberName := druidv1alpha1.GetMemberName(etcd.Spec.MemberNamePrefix, pod.Name)
-		role, found := rolesByMemberName[memberName]
-		if !found {
-			// No live member for this pod (e.g. not yet joined): treat as a
-			// follower; the quorum check still gates the eventual deletion.
-			role = memberRolePriorityUnknown
-		}
-		candidates = append(candidates, podUpdateCandidate{
+		candidate := podUpdateCandidate{
 			pod:          pod,
 			readiness:    readinessOfEtcdContainer(pod),
-			rolePriority: role,
-		})
+			rolePriority: memberRolePriorityUnknown,
+		}
+		if member, found := membersByName[druidv1alpha1.GetMemberName(etcd.Spec.MemberNamePrefix, pod.Name)]; found {
+			candidate.rolePriority = rolePriorityOf(member.Role)
+			// The readiness probe lags; a member that etcd already reports unhealthy is not participating.
+			if !member.IsHealthy() {
+				candidate.readiness = etcdContainerNotReady
+			}
+		}
+		candidates = append(candidates, candidate)
 	}
 	return candidates
 }

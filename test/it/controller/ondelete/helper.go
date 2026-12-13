@@ -130,20 +130,6 @@ func patchStsUpdateStrategy(ctx context.Context, t *testing.T, cl client.Client,
 	}, 5*time.Second, 200*time.Millisecond).Should(Succeed())
 }
 
-// patchStsReadyReplicas bumps sts.Status.ReadyReplicas
-func patchStsReadyReplicas(ctx context.Context, t *testing.T, cl client.Client, sts *appsv1.StatefulSet, ready int32) {
-	g := NewWithT(t)
-	g.Eventually(func() error {
-		current := &appsv1.StatefulSet{}
-		if err := cl.Get(ctx, client.ObjectKeyFromObject(sts), current); err != nil {
-			return err
-		}
-		patch := current.DeepCopy()
-		patch.Status.ReadyReplicas = ready
-		return cl.Status().Patch(ctx, patch, client.MergeFrom(current))
-	}, 5*time.Second, 200*time.Millisecond).Should(Succeed())
-}
-
 // createStsPods creates pods 0..count-1 of sts, all at the given revision and readiness.
 func createStsPods(ctx context.Context, t *testing.T, cl client.Client, sts *appsv1.StatefulSet, count int, revision string, ready bool) []*corev1.Pod {
 	pods := make([]*corev1.Pod, 0, count)

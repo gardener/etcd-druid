@@ -25,7 +25,7 @@ import (
 // Reconciler reconciles secrets referenced in Etcd objects.
 type Reconciler struct {
 	client.Client
-	config druidconfigv1alpha1.SecretControllerConfiguration
+	Config druidconfigv1alpha1.SecretControllerConfiguration
 	logger logr.Logger
 }
 
@@ -33,8 +33,8 @@ type Reconciler struct {
 func NewReconciler(mgr manager.Manager, config druidconfigv1alpha1.SecretControllerConfiguration) *Reconciler {
 	return &Reconciler{
 		Client: mgr.GetClient(),
-		config: config,
-		logger: log.Log.WithName(controllerName),
+		Config: config,
+		logger: log.Log.WithName("secret-controller"),
 	}
 }
 

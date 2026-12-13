@@ -26,6 +26,7 @@ func TestOnDeleteStrategyPredicate(t *testing.T) {
 		oldStrategy  appsv1.StatefulSetUpdateStrategyType
 		newStrategy  appsv1.StatefulSetUpdateStrategyType
 		object       client.Object
+		oldObject    client.Object
 		expectCreate bool
 		expectUpdate bool
 		expectDelete bool
@@ -65,8 +66,13 @@ func TestOnDeleteStrategyPredicate(t *testing.T) {
 			expectDelete: false,
 		},
 		{
-			name: "OnDelete StatefulSet not owned by an Etcd is filtered out",
+			name: "OnDelete StatefulSet not owned by an Etcd is filtered out, even on a revision change",
 			object: &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "orphan", Namespace: testStsNamespace},
+				Spec:       appsv1.StatefulSetSpec{UpdateStrategy: appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType}},
+				Status:     appsv1.StatefulSetStatus{UpdateRevision: "rev-2"},
+			},
+			oldObject: &appsv1.StatefulSet{
 				ObjectMeta: metav1.ObjectMeta{Name: "orphan", Namespace: testStsNamespace},
 				Spec:       appsv1.StatefulSetSpec{UpdateStrategy: appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType}},
 				Status:     appsv1.StatefulSetStatus{UpdateRevision: "rev-1"},
@@ -87,6 +93,9 @@ func TestOnDeleteStrategyPredicate(t *testing.T) {
 			if tc.object != nil {
 				oldObj = tc.object
 				newObj = tc.object
+				if tc.oldObject != nil {
+					oldObj = tc.oldObject
+				}
 			} else {
 				oldObj = stsWithStrategy("old", tc.oldStrategy, "")
 				newObj = stsWithStrategy("new", tc.newStrategy, "")

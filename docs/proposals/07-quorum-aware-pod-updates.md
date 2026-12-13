@@ -47,7 +47,7 @@ Moving the pod update process under druid's control, via the `OnDelete` strategy
 2. **Reduce unnecessary leader elections.** Update followers before the leader, so the leader-election does not happen as frequently during a rollout.
 3. **Enable safer in-place volume changes.** A safer PVC resize procedure benefits from controlled replacement of pods, which is what `OnDelete` provides. The resize flow itself is out of scope for this DEP and is covered separately (see [Interaction with PVC Resizing](#interaction-with-pvc-resizing)).
 
-For a single-member etcd cluster, quorum cannot be preserved while replacing the sole member. The update therefore necessarily incurs transient unavailability, and there is no member-ordering decision to make.
+For an etcd cluster of one or two members, quorum cannot be preserved while replacing any member, so the update necessarily incurs transient unavailability (see [Clusters of One or Two Members](#clusters-of-one-or-two-members)).
 
 ### Goals
 
@@ -57,6 +57,7 @@ For a single-member etcd cluster, quorum cannot be preserved while replacing the
 
 - This proposal does not claim to prevent all forms of quorum loss. It reduces the likelihood of quorum loss that arises from applying the StatefulSet's default, health-agnostic rolling order to a quorum-sensitive workload.
 - This proposal does not cover the PVC resizing or volume replacement flow itself. `OnDelete` is recommended for a safe resize procedure, but the resize flow is covered in a separate proposal (see [Interaction with PVC Resizing](#interaction-with-pvc-resizing)).
+- This proposal does not preserve availability while updating a single-member etcd cluster. Doing so would require temporarily scaling the cluster to 2 members, waiting for the new member to become healthy and fully synchronized, replacing the original member and then scaling back to 1. Such a temporary membership expansion needs additional capacity, persistent-storage and member-lifecycle management, and recovery handling, so it is left out of scope.
 
 ## Proposal
 
@@ -73,8 +74,8 @@ featureGates:
 - **Maturity:** Alpha
 - **Default:** `false`
 - **Scope:** Operator-wide. The gate applies to every etcd cluster managed by that etcd-druid instance; there is no per-cluster override.
-- **Effect when enabled:** The Etcd reconciler sets `spec.updateStrategy.type = OnDelete` on every managed StatefulSet, and the OnDelete controller (described below) orchestrates pod updates.
-- **Effect when disabled:** The Etcd reconciler sets `spec.updateStrategy.type = RollingUpdate` on the StatefulSet, preserving the current behaviour. The OnDelete controller's predicate does not match, so it stays inert.
+- **Effect when enabled:** The Etcd reconciler sets `spec.updateStrategy.type = OnDelete` on every managed StatefulSet, and the OnDelete controller (described below) is registered and orchestrates pod updates.
+- **Effect when disabled:** The Etcd reconciler sets `spec.updateStrategy.type = RollingUpdate` on the StatefulSet, preserving the current behaviour. The OnDelete controller is not registered with the controller manager.
 
 **Why a feature gate.**
 
@@ -99,9 +100,9 @@ The Etcd reconciler writes the StatefulSet spec; the OnDelete controller only de
 
 The OnDelete controller is stateless: every reconciliation re-reads the current StatefulSet's `.status.updateRevision` and the current pod set. If the Etcd reconciler pushes a new pod template while OnDelete is mid-rollout of a prior revision, the next reconciliation observes the new `updateRevision`, treats every pod whose `controller-revision-hash` no longer matches as outdated (including ones already updated against the prior revision), and continues the procedure from there. No explicit handover between controllers is needed.
 
-When the feature gate's effective state changes, either at runtime (operator config update + restart) or as a result of a druid version upgrade/downgrade, the Etcd reconciler updates the StatefulSet's `spec.updateStrategy.type` first; the OnDelete controller's predicate (`spec.updateStrategy.type == OnDelete`) then engages or disengages accordingly. The Kubernetes StatefulSet controller and the OnDelete controller therefore never act on pod updates concurrently. See [Transitioning Between Strategies](#transitioning-between-strategies) for the full handover behaviour.
+When the feature gate's effective state changes, either at runtime (operator config update + restart) or as a result of a druid version upgrade/downgrade, etcd-druid restarts and registers the OnDelete controller only if the gate is now enabled. The Etcd reconciler then updates the StatefulSet's `spec.updateStrategy.type`. Because the OnDelete controller's predicate also requires `spec.updateStrategy.type == OnDelete`, it acts only after the Kubernetes StatefulSet controller has stopped rolling pods. The two controllers therefore never act on pod updates concurrently. See [Transitioning Between Strategies](#transitioning-between-strategies) for the full handover behaviour.
 
-**Controller predicate:** The controller only reconciles StatefulSets whose `spec.updateStrategy.type` is set to `OnDelete`. This means the controller is always registered in the controller manager but has zero overhead for clusters using `RollingUpdate`.
+**Controller registration and predicate:** The controller is registered in the controller manager only when the `QuorumAwareUpdates` feature gate is enabled; with the gate disabled it does not run at all. Once registered, it only reconciles StatefulSets that are owned by an `Etcd` resource and whose `spec.updateStrategy.type` is set to `OnDelete`. It also watches the pods of those StatefulSets, so pod deletion, recreation and readiness changes trigger a new reconciliation.
 
 ### Determining Whether a Pod Needs Updating
 
@@ -129,16 +130,16 @@ The OnDelete controller needs two kinds of signal: per-pod signals that help it 
 
 Both per-pod signals can be *lagging*: the readiness probe only flips a member to not-ready after its `failureThreshold` consecutive failures, so a member that has silently gone bad can still report ready for several probe periods. That lag is acceptable for *selecting* a pod to delete, but not for *deciding whether a deletion is safe*. For the safety decision the controller consults etcd directly, giving the cluster-level signal:
 
-**Does the live cluster still hold quorum, and would removing this member break it?** The controller issues a single `MemberList` call to the cluster and reads, for each member, its live role and whether it is healthy right now. This live view, and not the lagging readiness probe, is what gates every deletion in the [Pod Update Procedure](#pod-update-procedure). Health is fail-closed: if a member cannot be reached, or the call fails outright, it is treated as unhealthy and the deletion is held rather than risked.
+**Does the live cluster still hold quorum, and would restarting this member break it?** The controller issues a single linearizable `MemberList` call to the cluster and then probes each member with a `Status` call and a KV read, which gives, for each member, its live role and whether it is healthy right now. This live view, and not the lagging readiness probe, is what gates every deletion in the [Pod Update Procedure](#pod-update-procedure). Health is fail-closed: a member that cannot be reached is treated as unhealthy.
+
+If the member list cannot be fetched at all, the controller holds and requeues rather than acting. This includes the case where the cluster has actually lost quorum. etcd's client API offers no conclusive signal of quorum loss: a successful linearizable call proves that quorum exists, while a failure (a timeout, or one member not seeing a leader) proves nothing. This is a deliberate trade-off: with parallel pod management, `RollingUpdate` would still replace the highest-ordinal outdated pod, which may or may not help the cluster recover, whereas the OnDelete controller does not act on a cluster whose state it cannot observe. Recovering from quorum loss is handled by etcd-backup-restore and operator tasks (see [Recovery from Quorum Loss](../usage/recovering-etcd-clusters.md)) and is out of scope for this proposal.
 
 
 ### Pod Update Procedure
 
-The controller deletes at most one pod per reconciliation cycle. The invariant that protects quorum is this: it never deletes a pod whose removal would drop the live cluster below quorum. Before every deletion the controller checks the live member list (see [Health Assessment](#health-assessment)) and confirms that the healthy voting members surviving the removal still form a quorum; if they would not, it holds and requeues instead of deleting. Participating pods are therefore updated strictly one at a time, each only after the previously-updated pod has rejoined quorum.
+The controller deletes at most one pod per reconciliation cycle. The invariant that protects quorum is this: it never deletes a pod whose restart would drop the live cluster below quorum. Deleting a pod does not remove its etcd member from the cluster; the member stays registered and only restarts when the StatefulSet recreates the pod. The required quorum is therefore still a majority of *all* voting members. Before every deletion the controller checks the live member list (see [Health Assessment](#health-assessment)) and confirms that the healthy voting members other than the one being restarted still meet that quorum; if they do not, it holds and requeues instead of deleting. Participating pods are therefore updated strictly one at a time, each only after the previously-updated pod has rejoined quorum.
 
-Non-participating pods do not count toward quorum, so they carry no such constraint: the controller recreates them in successive cycles without waiting for each one to come back.
-
-There is one deliberate exception to the one-at-a-time cadence. If the live check shows the cluster has *already* lost quorum, there is no longer a quorum to protect, and waiting one pod at a time only prolongs the outage. In that case the controller deletes all outdated pods together, so the StatefulSet recreates them at the new revision and might resolve the previous issues the cluster was facing.
+Non-participating pods are not part of the healthy quorum, so restarting one does not reduce it. As long as the rest of the cluster holds quorum, the controller recreates them in successive cycles without waiting for each one to come back.
 
 This cadence applies to clusters of all sizes. Clusters with more than three replicas have the quorum headroom to update multiple *participating* pods concurrently, but that optimization is intentionally deferred: parallel updates would require handling partial-batch outcomes (one pod of a batch rejoining while another stalls), which significantly complicates the controller's decisions. The first iteration keeps the conservative one-at-a-time cadence for participating pods at every cluster size (see [Future Scope](#future-scope)).
 
@@ -146,41 +147,66 @@ The procedure in each reconciliation cycle:
 
 **Step 1: Check if all pods are up to date.** Compare each pod's `controller-revision-hash` with the StatefulSet's `.status.updateRevision`. If all match, the update is complete.
 
-**Intermediate Step** Once at least one pod is outdated and the pod set is settled (no deletion in flight and the StatefulSet has created all desired pods), the controller fetches the live member list once for the remainder of the cycle. Single-node clusters are the exception: they have no quorum to protect, so the controller skips the live fetch and quorum checks entirely and proceeds straight to deleting the sole outdated pod (see [Single-Node Clusters](#single-node-clusters)). If the live view shows quorum is already lost, the controller takes the recovery path described above - deleting all outdated pods together - and skips the per-pod steps below. Otherwise it proceeds, applying the quorum check to each candidate before deleting it.
+**Intermediate Step** Once at least one pod is outdated and the pod set is settled (the StatefulSet status reflects its latest spec, no deletion is in flight, and the pod count matches `spec.replicas`), the controller fetches the live member list once for the remainder of the cycle. Clusters of one or two members are the exception: they lose quorum whenever any member is down, so the controller skips the live fetch and the quorum check and continues with the steps below on Kubernetes readiness alone (see [Clusters of One or Two Members](#clusters-of-one-or-two-members)). For all other clusters, if the member list cannot be fetched the controller holds and requeues (see [Health Assessment](#health-assessment)); otherwise it continues with the steps below, applying the quorum check to each candidate before deleting it.
 
-**Step 2: Check for non-participating pods that need updating.** If any outdated pod is non-participating (etcd container not-ready), select one for deletion. Selection across all outdated pods uses the following order comparison table:
+**Step 2: Check for non-participating pods that need updating.** If any outdated pod is non-participating (etcd container not-ready, or its member already reported unhealthy by etcd), select one for deletion. Selection across all outdated pods uses the following order comparison table:
 
 | Priority | Readiness | Role | Rationale |
 |----------|-----------|------|-----------|
-| First (delete first) | **Not ready** | any | Not participating in quorum, so a deletion cannot break it. Within this group, pick higher ordinal first for determinism. |
+| First (delete first) | **Not ready**, or reported unhealthy by etcd | any | Not participating in quorum, so a deletion cannot break it. Within this group, pick higher ordinal first for determinism. |
 | Second | Ready or unknown | Learner | Non-voting, so a deletion costs nothing to quorum. |
 | Third | Ready or unknown | Follower | Voting but not the leader, so deleting avoids a leader election. |
-| Fourth | Ready or unknown | Unknown role | Role could not be determined, so treated conservatively like a follower. |
+| Fourth | Ready or unknown | Unknown role | The pod has no live member, or no member list was fetched (clusters of one or two members). It sorts after followers and before the leader. |
 | Last (delete last) | Ready or unknown | **Leader** | Deleting the leader forces a leader election, so it is updated last. |
 
-Within the not-ready group role is irrelevant (a non-participating member triggers no leader election). When there's a tie at any level, higher ordinal is preferred.
+Within the not-ready group role is irrelevant (a non-participating member triggers no leader election). Among ready or unknown pods with the same role, a pod with unknown readiness is preferred over a ready one. Any remaining tie is broken by preferring the higher ordinal.
 
 Delete the selected pod (subject to the quorum check below) and requeue. Deleting any of these pods causes the StatefulSet controller to recreate it at the new revision, so it leaves the outdated set and is never re-selected in this step. If a recreated pod cannot come back, the rollout holds at Step 3 (which waits for all updated pods to participate) rather than being retried here.
 
-**Step 3: Ensure all updated pods are participating.** Before touching any participating pod, verify that every pod already carrying the latest revision is in a participating state. If any updated pod is still non-participating (for example, a pod deleted in a previous cycle has not yet rejoined the quorum), requeue and wait. This prevents the controller from removing a second participating member while a previously-updated one is still recovering.
+**Step 3: Ensure all updated pods are participating.** Before touching any participating pod, verify that every pod already carrying the latest revision is in a participating state. If any updated pod is still non-participating (for example, a pod deleted in a previous cycle has not yet rejoined the quorum), requeue and wait. This prevents the controller from restarting a second participating member while a previously-updated one is still recovering.
 
 **Step 4: Update one participating pod.** At this point, all outdated pods are participating. Select one for deletion using the same total ordering as Step 2 comparator within the ready/unknown group, learner → follower → unknown-role → leader.
 
-> **Note:** The controller determines member roles from the live `MemberList` response (the same call used for the quorum check). The leader is identified from `StatusResponse.Leader` reported by any healthy member, not from a lease. Although the `MemberList` call is linearizable, the per-member `Status` probes that contain role and health data are made individually to each member endpoint after the list succeeds. A probe timeout or transient dial failure leaves that member's role as `Unknown`, which the comparator then treats as a follower. At worst this may cause the controller to delete what it believes is a follower when the member is in fact the leader, triggering one extra leader election.
+> **Note:** The controller determines member roles from the live `MemberList` response (the same call used for the quorum check). The leader is identified from `StatusResponse.Leader` reported by any healthy member, not from a lease. Although the `MemberList` call is linearizable, the per-member `Status` and KV probes that provide role and health data are made individually to each member endpoint after the list succeeds. A probe timeout or transient dial failure marks that member unhealthy, and if no healthy member reports the leader, the leader looks like a follower. At worst this may cause the controller to delete what it believes is a follower when the member is in fact the leader, triggering one extra leader election.
 
 > **Note:** When the leader pod is deleted with a normal grace period, the etcd server attempts a graceful [leadership transfer](https://github.com/etcd-io/etcd/blob/326d5a2e7765d1d918865d2c3897f0a27320db80/server/etcdserver/server.go#L1319-L1331) to a follower before shutting down. This transfer is **best-effort**: etcd initiates it during shutdown but does not wait for it to succeed, so a leader election can still occur if the handover does not complete in time. In the common case the handover succeeds and the cluster avoids a full leader-election downtime, which is why an explicit move-leader call from the controller before updating a leader is not needed.
 
 Delete the selected pod (subject to the quorum check below) and requeue.
 
-**Quorum check before every deletion.** Steps 2 and 4 select *which* pod to delete from Kubernetes-level signals, but the deletion itself is gated on the live cluster view. Immediately before deleting, the controller maps the selected pod to its etcd member and confirms, from the live member list, that the healthy voting members surviving the removal still form a quorum. If removal would be unsafe — or if the pod cannot be mapped to a live member, or the member list could not be fetched — the controller holds and requeues instead of deleting. This is what makes a stale readiness observation or an imprecise role determination tolerable: they can only misguide the *selection*, but never cause a deletion that breaches quorum, because the live check has the final say. Single-node clusters are exempt from this, as covered above.
+**Quorum check before every deletion.** Steps 2 and 4 select *which* pod to delete from Kubernetes-level signals, but the deletion itself is gated on the live cluster view. Immediately before deleting, the controller maps the selected pod to its etcd member by member name (taking `spec.memberNamePrefix` into account). A healthy member is always listed under its name, so a pod without a live member (for example one that never joined) cannot reduce the number of healthy voters, and the controller deletes it without further checks. Otherwise it checks the live member list with restart semantics: the deleted pod's member stays registered and only restarts, so the required quorum is computed over all voting members (`totalVoters/2 + 1`), and the healthy voting members other than the selected one must meet it on their own. A learner does not vote, so restarting it is always allowed. For example, in a 4-member cluster with one member already unhealthy, restarting a second member leaves 2 healthy voters against a quorum of 3, so the controller holds. If the check fails, the controller holds and requeues instead of deleting. This is what makes a stale readiness observation or an imprecise role determination tolerable: they can only misguide the *selection*, but never cause a deletion that breaches quorum, because the live check has the final say. Clusters of one or two members are exempt from this, as covered above.
+
+This differs from scale-in ([DEP-08](08-scale-in.md)), which permanently removes the member from the cluster and therefore computes quorum over the voting members that remain after the removal.
 
 **Step 5: Repeat** until all pods are up to date.
 
 The following diagram summarizes the OnDelete update procedure:
 
-<div align="center">
-<img src="assets/07-OnDelete-StateDiagram.png" alt="OnDelete state diagram showing the simplified pod update procedure" width="700">
-</div>
+```mermaid
+flowchart TD
+    Start[Reconcile StatefulSet] --> Classify["Compare each pod's controller-revision-hash with status.updateRevision"]
+    Classify --> Outdated{Any pod outdated?}
+    Outdated -->|No| Done[Rollout complete]
+    Outdated -->|Yes| Settled{"Status observed, no pod terminating, and pod count equals replicas?"}
+    Settled -->|No| Hold[Hold and requeue]
+    Settled -->|Yes| Size{"Cluster of 3 or more members?"}
+    Size -->|No| PickCandidate
+    Size -->|Yes| FetchMembers[Fetch live member list]
+    FetchMembers -->|Fails| Hold
+    FetchMembers -->|OK| PickCandidate["Select candidate: not ready or unhealthy first, then learner, follower, unknown role, leader"]
+    PickCandidate --> NotReady{Candidate not ready?}
+    NotReady -->|No| Rejoin{All updated pods Ready?}
+    Rejoin -->|No| Hold
+    Rejoin -->|Yes| Fetched{Live member list fetched?}
+    NotReady -->|Yes| Fetched
+    Fetched -->|No| DeletePod[Delete the candidate]
+    Fetched -->|Yes| Mapped{Pod has a live member?}
+    Mapped -->|No| DeletePod
+    Mapped -->|Yes| Quorum{"Learner, or healthy other voters >= totalVoters/2 + 1?"}
+    Quorum -->|No| Hold
+    Quorum -->|Yes| DeletePod
+    DeletePod --> Observe[Wait for the cache to observe the deletion]
+    Observe --> Requeue[Requeue after 10s]
+```
 
 ### Pod Deletion Method
 
@@ -213,23 +239,25 @@ The PDB remains configured as today (`minAvailable = replicas/2 + 1` for multi-n
 
 Two mechanisms protect etcd pods from being disrupted by external actors:
 
-1. **PodDisruptionBudget (PDB)**: For a 3-member etcd cluster, `minAvailable` is set to 2, allowing at most 1 pod to be evicted at a time. For single-node clusters, `minAvailable` is 0 (PDB provides no protection). The PDB protects against evictions from VPA, node drain, and similar actors. The OnDelete controller bypasses the PDB via direct delete calls because it makes its own health-aware decisions.
+1. **PodDisruptionBudget (PDB)**: For a 3-member etcd cluster, `minAvailable` is set to 2, allowing at most 1 pod to be evicted at a time. For single-member clusters, `minAvailable` is 0 (PDB provides no protection). The PDB protects against evictions from VPA, node drain, and similar actors. The OnDelete controller bypasses the PDB via direct delete calls because it makes its own health-aware decisions.
 
 2. **Cluster autoscaler `safe-to-evict` annotation**: The `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` annotation prevents the cluster autoscaler from evicting etcd pods during node scale-down.
 
-### Single-Node Clusters
+### Clusters of One or Two Members
 
-For a single-member etcd cluster, quorum cannot be preserved while replacing the sole member. The controller therefore deletes the outdated pod and waits for its replacement, accepting a transient period of unavailability until the replacement becomes ready. Since there is no member-ordering decision to make and no deletion can preserve availability, the controller skips the live member fetch and quorum checks for this case.
+A cluster of one or two voting members loses quorum whenever any of its members is down, so no deletion order can preserve quorum while its pods are replaced. For these clusters the controller skips the live member fetch and the quorum check, which would otherwise hold the rollout forever. It still deletes one outdated pod at a time, not-ready pods first, and waits for each replacement to become Ready before deleting the next (Step 3). The resulting transient unavailability is the same as under `RollingUpdate` today.
+
+Bootstrap members joined through `bootstrapWithExistingCluster` (including those still being decommissioned) are part of the same etcd cluster and count towards its size, so a single-replica `Etcd` joined to two source members keeps the quorum check. Preserving availability for a single-member cluster by temporarily adding a member is a [Non-Goal](#non-goals).
 
 ### StatefulSet Status Fields
 
 The Kubernetes StatefulSet controller historically did not promote `status.currentRevision` to match `status.updateRevision` when the `OnDelete` strategy was used ([kubernetes/kubernetes#73492](https://github.com/kubernetes/kubernetes/issues/73492), [kubernetes/kubernetes#106055](https://github.com/kubernetes/kubernetes/issues/106055)). This has now been fixed upstream by [kubernetes/kubernetes#136833](https://github.com/kubernetes/kubernetes/pull/136833) and ships in Kubernetes `v1.37`. For clusters on Kubernetes versions below `v1.37`, however, the etcd-druid code that compares `currentRevision` with `updateRevision` (`IsStatefulSetReady` and the `AllMembersUpdated` condition) would incorrectly report the cluster as not ready under the `OnDelete` strategy.
 
-To support both pre-fix and post-fix Kubernetes versions, the OnDelete controller computes the equivalent information directly from the pods: it compares each pod's `controller-revision-hash` with the StatefulSet's `updateRevision`. The existing readiness and condition checks will be updated to use this pod-level comparison when the `OnDelete` strategy is active. This pod-level approach is robust across Kubernetes versions, so it remains valid after etcd-druid raises its minimum supported Kubernetes version to one that includes the upstream fix.
+To support both pre-fix and post-fix Kubernetes versions, the OnDelete controller computes the equivalent information directly from the pods: it compares each pod's `controller-revision-hash` with the StatefulSet's `updateRevision`. The existing readiness and condition checks use this pod-level comparison when the `OnDelete` strategy is active. The same applies to the `currentReplicas` and `replicas` fields of the `Etcd` status, which are derived from the StatefulSet's `currentReplicas`: under `OnDelete` they report the updated replicas once every replica is at the update revision. This pod-level approach is robust across Kubernetes versions, so it remains valid after etcd-druid raises its minimum supported Kubernetes version to one that includes the upstream fix.
 
 ### Transitioning Between Strategies
 
-The Etcd reconciler is the single owner of `StatefulSet.spec.updateStrategy.type`. On every reconciliation it sets this field based on the current state of the `QuorumAwareUpdates` feature gate: enabled → `OnDelete`, disabled → `RollingUpdate`. This invariant means that whenever the gate's effective state changes, the StatefulSet's strategy follows on the next reconciliation, and no manual intervention is required to keep the two in sync.
+The Etcd reconciler is the single owner of `StatefulSet.spec.updateStrategy.type`. On every reconciliation it sets this field based on the current state of the `QuorumAwareUpdates` feature gate: enabled → `OnDelete`, disabled → `RollingUpdate`. This invariant means that whenever the gate's effective state changes, the StatefulSet's strategy follows on the next reconciliation, and no manual intervention is required to keep the two in sync. When `EnableEtcdSpecAutoReconcile` is disabled, that reconciliation happens only once the `Etcd` is annotated for reconciliation, so a rollout that is in flight when the gate is disabled resumes at that point.
 
 The gate's effective state can change in two ways:
 
@@ -239,13 +267,13 @@ The gate's effective state can change in two ways:
 **Switch from `RollingUpdate` to `OnDelete`.**
 
 1. On the next Etcd reconciliation, the StatefulSet component sets `spec.updateStrategy.type` to `OnDelete`. The Kubernetes StatefulSet controller stops auto-rolling pods.
-2. The OnDelete controller's predicate now matches the StatefulSet and engages. If a `RollingUpdate` was in flight (some pods at the new revision, some not), the OnDelete controller observes the same `controller-revision-hash` labels and continues from where the previous controller left off, in health-aware order. Pods already updated by the StatefulSet controller are not re-deleted.
+2. The OnDelete controller, registered because the gate is enabled, now matches the StatefulSet through its predicate and engages. If a `RollingUpdate` was in flight (some pods at the new revision, some not), the OnDelete controller observes the same `controller-revision-hash` labels and continues from where the previous controller left off, in health-aware order. Pods already updated by the StatefulSet controller are not re-deleted.
 3. If no pods are outdated, the OnDelete controller simply watches for future template changes.
 4. If the previous `RollingUpdate` had stalled waiting for some pod to come back, the OnDelete controller also waits for those; the wait behaviour is unchanged, only the selection order for subsequent pods differs.
 
 **Switch from `OnDelete` to `RollingUpdate`.**
 
-1. On the next Etcd reconciliation, the StatefulSet component sets `spec.updateStrategy.type` to `RollingUpdate`. The OnDelete controller's predicate no longer matches; it disengages.
+1. With the gate disabled, etcd-druid starts without the OnDelete controller. On the next Etcd reconciliation, the StatefulSet component sets `spec.updateStrategy.type` to `RollingUpdate`.
 2. The Kubernetes StatefulSet controller resumes pod updates in ordinal order. Because it also consults `controller-revision-hash` and `.status.updateRevision`, pods already updated by the OnDelete controller are not re-rolled: only the remaining outdated ones are processed.
 
 Both switches are inherently safe because they touch only the StatefulSet's `spec.updateStrategy.type` field; no pod is deleted as part of the switch itself. A pod whose deletion is in flight when the switch happens completes its lifecycle normally and is replaced; the new strategy applies to subsequent pods.
@@ -266,6 +294,10 @@ Since VPA does not modify the StatefulSet pod template, it does not trigger a ne
 The PVC resizing story ([etcd-druid#481](https://github.com/gardener/etcd-druid/issues/481)) benefits from the `OnDelete` strategy: replacing pods one-by-one in a controlled, health-aware order is a safer way to carry out a per-pod resize. `OnDelete` is recommended for that flow rather than strictly required. The resize flow itself is out of scope for this DEP and will be covered in a separate proposal.
 
 The OnDelete controller's own detection of outdated pods is based on the `controller-revision-hash` label, which is computed from the pod template spec only and does not include `volumeClaimTemplates`. A change to `storageCapacity` or `storageClass` alone will therefore not trigger the OnDelete controller; the PVC resize flow will handle pod replacement through its own mechanism.
+
+### Known Limitations
+
+- **Client TLS scheme changes**: Enabling or disabling client TLS on a cluster of three or more members holds the rollout. The etcd client is built from the desired TLS configuration, which the outdated pods do not serve yet, so the member list cannot be fetched. This will be addressed separately by dialing each member with the configuration its pod is running with.
 
 ### Future Scope
 

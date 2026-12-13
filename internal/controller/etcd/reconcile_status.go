@@ -70,9 +70,13 @@ func (r *Reconciler) inspectStatefulSetAndMutateETCDStatus(ctx component.Operato
 		if etcd.Status.ObservedGeneration == nil || *etcd.Status.ObservedGeneration != etcd.Generation {
 			expectedReplicas = *sts.Spec.Replicas
 		}
-		etcd.Status.CurrentReplicas = sts.Status.CurrentReplicas
+		currentReplicas, err := kubernetes.GetCurrentReplicas(ctx, r.client, sts)
+		if err != nil {
+			return ctrlutils.ReconcileWithError(err)
+		}
+		etcd.Status.CurrentReplicas = currentReplicas
 		etcd.Status.ReadyReplicas = sts.Status.ReadyReplicas
-		etcd.Status.Replicas = sts.Status.CurrentReplicas
+		etcd.Status.Replicas = currentReplicas
 		if druidv1alpha1.ArePodsManagedByEtcdDruid(etcd) {
 			ready, notReadyReason, err := kubernetes.IsStatefulSetReady(ctx, r.client, expectedReplicas, sts)
 			if err != nil {

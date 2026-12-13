@@ -122,6 +122,9 @@ test-unit: $(GINKGO)
 	./internal/controller/etcdopstask/... \
 	./internal/controller/secret/... \
 	./internal/controller/compaction/... \
+	./internal/controller/ondelete/... \
+	./internal/client/... \
+	./internal/etcd/... \
 	./internal/component/... \
 	./internal/errors/... \
 	./internal/store/... \
@@ -171,8 +174,8 @@ test-e2e: $(KUBECTL) $(HELM) $(SKAFFOLD)
 ci-e2e-kind: $(GINKGO) $(YQ) $(KIND)
 	@BUCKET_NAME=$(BUCKET_NAME) PROVIDERS=$(PROVIDERS) $(HACK_DIR)/ci-e2e-kind.sh
 
-# Same as ci-e2e-kind but deploys with the QuorumAwareUpdates
-# feature gate enabled to run the ondelete e2e test suite (TestOnDeleteRollout)
+# Same as ci-e2e-kind but deploys with the QuorumAwareUpdates feature gate enabled
+# and runs the OnDelete e2e tests (TestOnDelete*) in test/e2e/controller.
 .PHONY: ci-e2e-kind-ondelete
 ci-e2e-kind-ondelete: $(GINKGO) $(YQ) $(KIND)
 	@BUCKET_NAME=$(BUCKET_NAME) PROVIDERS=$(PROVIDERS) $(HACK_DIR)/ci-e2e-kind-ondelete.sh

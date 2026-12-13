@@ -115,8 +115,8 @@ type ControllerConfiguration struct {
 	Etcd EtcdControllerConfiguration `json:"etcd"`
 	// Compaction is the configuration for the compaction controller.
 	Compaction CompactionControllerConfiguration `json:"compaction"`
-	// OnDelete is the configuration for the ondelete controller.
-	OnDelete OnDeleteControllerConfiguration `json:"ondelete"`
+	// OnDelete is the configuration for the OnDelete controller.
+	OnDelete OnDeleteControllerConfiguration `json:"onDelete"`
 	// EtcdCopyBackupsTask is the configuration for the EtcdCopyBackupsTask controller.
 	EtcdCopyBackupsTask EtcdCopyBackupsTaskControllerConfiguration `json:"etcdCopyBackupsTask"`
 	// Secret is the configuration for the Secret controller.

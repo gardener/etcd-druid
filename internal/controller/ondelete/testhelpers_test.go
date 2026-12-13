@@ -34,16 +34,6 @@ func stsFixture(name, namespace, updateRevision string, replicas int32) *appsv1.
 	}
 }
 
-// withStsOwner stamps a controller OwnerReference pointing at sts onto the pod.
-// ListStatefulSetPods now filters by controller ownership, so test pods must be
-// owned by their STS to be counted.
-func withStsOwner(pod *corev1.Pod, sts *appsv1.StatefulSet) *corev1.Pod {
-	pod.OwnerReferences = []metav1.OwnerReference{
-		*metav1.NewControllerRef(sts, appsv1.SchemeGroupVersion.WithKind("StatefulSet")),
-	}
-	return pod
-}
-
 // makeStsPod creates a pod with the given StatefulSet labels and revision.
 // participating sets whether its etcd container is ready. The pod is owned by
 // the matching StatefulSet so it is included by ListStatefulSetPods.

@@ -115,6 +115,23 @@ func AreStatefulSetReplicasUpdated(ctx context.Context, cl client.Client, sts *a
 	return updated == desired, nil
 }
 
+// GetCurrentReplicas returns sts.Status.CurrentReplicas. Under OnDelete, Kubernetes before v1.37 never
+// promotes the current revision (kubernetes/kubernetes#136833), so once every replica is at the update
+// revision the updated replicas are returned instead.
+func GetCurrentReplicas(ctx context.Context, cl client.Client, sts *appsv1.StatefulSet) (int32, error) {
+	if sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
+		return sts.Status.CurrentReplicas, nil
+	}
+	allUpdated, err := AreStatefulSetReplicasUpdated(ctx, cl, sts)
+	if err != nil {
+		return 0, err
+	}
+	if allUpdated {
+		return sts.Status.UpdatedReplicas, nil
+	}
+	return sts.Status.CurrentReplicas, nil
+}
+
 // GetStatefulSet fetches StatefulSet created for the etcd. Nil will be returned if one of these conditions are met:
 // - StatefulSet is not found
 // - StatefulSet is not controlled by the etcd

@@ -24,6 +24,8 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	. "github.com/onsi/gomega"
 )
@@ -71,23 +73,32 @@ func namesOf(pods []corev1.Pod) []string {
 	return names
 }
 
-func TestRequeueIfPodsTerminatingOrMissing(t *testing.T) {
+func TestRequeueUntilStatefulSetSettled(t *testing.T) {
+	settledPods := []corev1.Pod{
+		*makeStsPod("p-0", testStsNamespace, testRevNew, true),
+		*makeStsPod("p-1", testStsNamespace, testRevNew, true),
+		*makeStsPod("p-2", testStsNamespace, testRevNew, true),
+	}
 	tests := []struct {
 		name               string
 		desiredReplicas    *int32
+		observedGeneration int64
 		pods               []corev1.Pod
 		expectEmpty        bool
 		expectReasonSubstr string
 	}{
 		{
-			name:            "settled pod set -> empty reason",
+			name:            "settled pod set -> continue",
 			desiredReplicas: ptr.To(int32(3)),
-			pods: []corev1.Pod{
-				*makeStsPod("p-0", testStsNamespace, testRevNew, true),
-				*makeStsPod("p-1", testStsNamespace, testRevNew, true),
-				*makeStsPod("p-2", testStsNamespace, testRevNew, true),
-			},
-			expectEmpty: true,
+			pods:            settledPods,
+			expectEmpty:     true,
+		},
+		{
+			name:               "status has not observed the latest generation -> requeue",
+			desiredReplicas:    ptr.To(int32(3)),
+			observedGeneration: 1,
+			pods:               settledPods,
+			expectReasonSubstr: "has not observed generation 2",
 		},
 		{
 			name:            "any terminating pod -> reason names the terminating pod",
@@ -100,21 +111,27 @@ func TestRequeueIfPodsTerminatingOrMissing(t *testing.T) {
 			expectReasonSubstr: "p-1",
 		},
 		{
-			name:            "pod count below desired -> reason mentions counts",
+			name:            "pod count below desired -> requeue",
 			desiredReplicas: ptr.To(int32(3)),
 			pods: []corev1.Pod{
 				*makeStsPod("p-0", testStsNamespace, testRevNew, true),
 			},
-			expectReasonSubstr: "below desired 3",
+			expectReasonSubstr: "pod count 1 does not match desired 3",
 		},
 		{
-			name:            "hibernation (desired=0) with no pods -> empty reason",
+			name:               "pod count above desired (scale-in in progress) -> requeue",
+			desiredReplicas:    ptr.To(int32(2)),
+			pods:               settledPods,
+			expectReasonSubstr: "pod count 3 does not match desired 2",
+		},
+		{
+			name:            "hibernation (desired=0) with no pods -> continue",
 			desiredReplicas: ptr.To(int32(0)),
 			pods:            nil,
 			expectEmpty:     true,
 		},
 		{
-			name:            "nil spec.replicas is treated as 0 -> empty reason for empty pod set",
+			name:            "nil spec.replicas is treated as 0 -> continue for empty pod set",
 			desiredReplicas: nil,
 			pods:            nil,
 			expectEmpty:     true,
@@ -134,10 +151,17 @@ func TestRequeueIfPodsTerminatingOrMissing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			g := NewWithT(t)
-			sts := &appsv1.StatefulSet{Spec: appsv1.StatefulSetSpec{Replicas: tc.desiredReplicas}}
+			sts := &appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Generation: 2},
+				Spec:       appsv1.StatefulSetSpec{Replicas: tc.desiredReplicas},
+				Status:     appsv1.StatefulSetStatus{ObservedGeneration: 2},
+			}
+			if tc.observedGeneration != 0 {
+				sts.Status.ObservedGeneration = tc.observedGeneration
+			}
 			state := &podRolloutState{sts: sts, pods: tc.pods}
 			reconciler := &Reconciler{}
-			result := reconciler.requeueIfPodsTerminatingOrMissing(context.Background(), logr.Discard(), state)
+			result := reconciler.requeueUntilStatefulSetSettled(context.Background(), logr.Discard(), state)
 			if tc.expectEmpty {
 				g.Expect(result).To(Equal(ctrlutils.ContinueReconcile()))
 			} else {
@@ -151,10 +175,10 @@ func TestRequeueIfPodsTerminatingOrMissing(t *testing.T) {
 }
 
 func TestUpdatedNonParticipatingPodNames(t *testing.T) {
-	g := NewWithT(t)
 	t.Parallel()
 
-	t.Run("all participating -> empty", func(_ *testing.T) {
+	t.Run("all participating -> empty", func(t *testing.T) {
+		g := NewWithT(t)
 		pods := []corev1.Pod{
 			*makeStsPod("p-0", testStsNamespace, testRevNew, true),
 			*makeStsPod("p-1", testStsNamespace, testRevNew, true),
@@ -162,7 +186,8 @@ func TestUpdatedNonParticipatingPodNames(t *testing.T) {
 		g.Expect(updatedNonParticipatingPodNames(pods)).To(BeEmpty())
 	})
 
-	t.Run("returns the single non-participating pod's name", func(_ *testing.T) {
+	t.Run("returns the single non-participating pod's name", func(t *testing.T) {
+		g := NewWithT(t)
 		pods := []corev1.Pod{
 			*makeStsPod("p-0", testStsNamespace, testRevNew, true),
 			*makeStsPod("p-1", testStsNamespace, testRevNew, false),
@@ -171,7 +196,16 @@ func TestUpdatedNonParticipatingPodNames(t *testing.T) {
 		g.Expect(updatedNonParticipatingPodNames(pods)).To(ConsistOf("p-1"))
 	})
 
-	t.Run("returns all non-participating pod names, preserving list order", func(_ *testing.T) {
+	t.Run("a pod whose etcd container status is not yet published is not participating", func(t *testing.T) {
+		g := NewWithT(t)
+		recreated := makeStsPod("p-1", testStsNamespace, testRevNew, false)
+		recreated.Status.ContainerStatuses = nil
+		pods := []corev1.Pod{*makeStsPod("p-0", testStsNamespace, testRevNew, true), *recreated}
+		g.Expect(updatedNonParticipatingPodNames(pods)).To(ConsistOf("p-1"))
+	})
+
+	t.Run("returns all non-participating pod names, preserving list order", func(t *testing.T) {
+		g := NewWithT(t)
 		pods := []corev1.Pod{
 			*makeStsPod("p-0", testStsNamespace, testRevNew, true),
 			*makeStsPod("p-1", testStsNamespace, testRevNew, false),
@@ -185,32 +219,53 @@ func TestUpdatedNonParticipatingPodNames(t *testing.T) {
 
 func TestDeleteSelected(t *testing.T) {
 	ctx := context.Background()
-	g := NewWithT(t)
 
-	t.Run("terminating pod is not re-deleted, but a requeue is returned", func(_ *testing.T) {
+	// recordingClient returns a client that records Delete calls and lets a test inject a Delete error.
+	recordingClient := func(deleteErr error, objs ...client.Object) (client.Client, *[]client.DeleteOptions) {
+		var calls []client.DeleteOptions
+		cl := fake.NewClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				calls = append(calls, *(&client.DeleteOptions{}).ApplyOptions(opts))
+				if deleteErr != nil {
+					return deleteErr
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		}).Build()
+		return cl, &calls
+	}
+
+	t.Run("terminating pod is not re-deleted, but a requeue is returned", func(t *testing.T) {
+		g := NewWithT(t)
 		pod := withDeletionTimestamp(makeStsPod("p-0", testStsNamespace, testRevOld, false))
-		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(pod).Build()
+		cl, calls := recordingClient(nil, pod)
 		r := &Reconciler{client: cl, logger: logr.Discard()}
 
 		result := r.deleteSelectedPodAndWait(ctx, logr.Discard(), pod)
 		g.Expect(result.HasErrors()).To(BeFalse())
 		g.Expect(result.NeedsRequeue()).To(BeTrue())
-		g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})).To(Succeed())
+		g.Expect(*calls).To(BeEmpty())
 	})
 
-	t.Run("normal delete requeues", func(_ *testing.T) {
+	t.Run("delete carries a UID precondition and requeues", func(t *testing.T) {
+		g := NewWithT(t)
 		pod := makeStsPod("p-0", testStsNamespace, testRevOld, false)
-		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(pod).Build()
+		pod.UID = "p-0-uid"
+		cl, calls := recordingClient(nil, pod)
 		r := &Reconciler{client: cl, logger: logr.Discard()}
 
 		result := r.deleteSelectedPodAndWait(ctx, logr.Discard(), pod)
 		g.Expect(result.HasErrors()).To(BeFalse())
 		g.Expect(result.NeedsRequeue()).To(BeTrue())
-		// Pod should be gone from the fake client.
 		g.Expect(apierrors.IsNotFound(cl.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{}))).To(BeTrue())
+		g.Expect(*calls).To(HaveLen(1))
+		g.Expect((*calls)[0].Preconditions).ToNot(BeNil())
+		g.Expect((*calls)[0].Preconditions.UID).ToNot(BeNil())
+		g.Expect(*(*calls)[0].Preconditions.UID).To(Equal(pod.UID))
 	})
 
-	t.Run("pod-not-found on Delete is a benign race and requeues without error", func(_ *testing.T) {
+	t.Run("pod-not-found on Delete is a benign race and requeues without error", func(t *testing.T) {
+		g := NewWithT(t)
 		pod := makeStsPod("p-ghost", testStsNamespace, testRevOld, false)
 		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).Build() // pod not present
 		r := &Reconciler{client: cl, logger: logr.Discard()}
@@ -218,6 +273,19 @@ func TestDeleteSelected(t *testing.T) {
 		result := r.deleteSelectedPodAndWait(ctx, logr.Discard(), pod)
 		g.Expect(result.HasErrors()).To(BeFalse())
 		g.Expect(result.NeedsRequeue()).To(BeTrue())
+	})
+
+	t.Run("UID conflict on Delete (pod was recreated) is a benign race and requeues without error", func(t *testing.T) {
+		g := NewWithT(t)
+		pod := makeStsPod("p-0", testStsNamespace, testRevOld, true)
+		conflict := apierrors.NewConflict(corev1.Resource("pods"), pod.Name, fmt.Errorf("UID precondition failed"))
+		cl, _ := recordingClient(conflict, pod)
+		r := &Reconciler{client: cl, logger: logr.Discard()}
+
+		result := r.deleteSelectedPodAndWait(ctx, logr.Discard(), pod)
+		g.Expect(result.HasErrors()).To(BeFalse())
+		g.Expect(result.NeedsRequeue()).To(BeTrue())
+		g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})).To(Succeed())
 	})
 }
 
@@ -304,7 +372,7 @@ func TestReconcilePodRollout(t *testing.T) {
 		g.Expect(deletedPodCount(ctx, cl, p0, p1)).To(Equal(1))
 	})
 
-	t.Run("single-member cluster deletes its sole outdated pod", func(t *testing.T) {
+	t.Run("single-member cluster deletes its sole outdated pod without dialing etcd", func(t *testing.T) {
 		g := NewWithT(t)
 		singleEtcd := &druidv1alpha1.Etcd{
 			ObjectMeta: metav1.ObjectMeta{Name: testStsName, Namespace: testStsNamespace},
@@ -313,7 +381,7 @@ func TestReconcilePodRollout(t *testing.T) {
 		singleSts := stsFixture(testStsName, testStsNamespace, testRevNew, 1)
 		p := makeStsPod(testStsName+"-0", testStsNamespace, testRevOld, true)
 		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(p).Build()
-		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: healthyFactory(1)}
+		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: dialErrFactory()}
 
 		result, err := r.reconcilePodRollout(ctx, logr.Discard(), singleEtcd, singleSts)
 		g.Expect(err).ToNot(HaveOccurred())
@@ -321,18 +389,79 @@ func TestReconcilePodRollout(t *testing.T) {
 		g.Expect(apierrors.IsNotFound(cl.Get(ctx, client.ObjectKeyFromObject(p), &corev1.Pod{}))).To(BeTrue())
 	})
 
+	twoMemberEtcd := &druidv1alpha1.Etcd{
+		ObjectMeta: metav1.ObjectMeta{Name: testStsName, Namespace: testStsNamespace},
+		Spec:       druidv1alpha1.EtcdSpec{Replicas: 2},
+	}
+	twoMemberSts := stsFixture(testStsName, testStsNamespace, testRevNew, 2)
+
+	t.Run("two-member cluster deletes one outdated pod without dialing etcd", func(t *testing.T) {
+		g := NewWithT(t)
+		// No deletion order can keep a quorum of two, so the quorum check would hold forever.
+		p0 := makeStsPod(testStsName+"-0", testStsNamespace, testRevOld, true)
+		p1 := makeStsPod(testStsName+"-1", testStsNamespace, testRevOld, true)
+		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(p0, p1).Build()
+		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: dialErrFactory()}
+
+		result, err := r.reconcilePodRollout(ctx, logr.Discard(), twoMemberEtcd, twoMemberSts)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(requeued(result)).To(BeTrue())
+		g.Expect(deletedPodCount(ctx, cl, p0, p1)).To(Equal(1))
+	})
+
+	t.Run("two-member cluster does not delete the second pod until the first has rejoined", func(t *testing.T) {
+		g := NewWithT(t)
+		p0 := makeStsPod(testStsName+"-0", testStsNamespace, testRevOld, true)
+		p1 := makeStsPod(testStsName+"-1", testStsNamespace, testRevNew, false)
+		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(p0, p1).Build()
+		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: dialErrFactory()}
+
+		result, err := r.reconcilePodRollout(ctx, logr.Discard(), twoMemberEtcd, twoMemberSts)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(requeued(result)).To(BeTrue())
+		g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(p0), &corev1.Pod{})).To(Succeed())
+	})
+
+	t.Run("single-replica target joined to two bootstrap members keeps the quorum check", func(t *testing.T) {
+		g := NewWithT(t)
+		// The target pod is one of three voters; with a source member down, restarting it breaks quorum.
+		targetEtcd := &druidv1alpha1.Etcd{
+			ObjectMeta: metav1.ObjectMeta{Name: testStsName, Namespace: testStsNamespace},
+			Spec:       druidv1alpha1.EtcdSpec{Replicas: 1},
+		}
+		targetEtcd.Spec.Etcd.BootstrapWithExistingCluster = &druidv1alpha1.BootstrapWithExistingCluster{
+			Members: []druidv1alpha1.BootstrapExistingMember{
+				{Name: "etcd-source-0", PeerURLs: []string{"https://etcd-source-0:2380"}},
+				{Name: "etcd-source-1", PeerURLs: []string{"https://etcd-source-1:2380"}},
+			},
+		}
+		targetSts := stsFixture(testStsName, testStsNamespace, testRevNew, 1)
+		p := makeStsPod(testStsName+"-0", testStsNamespace, testRevOld, true)
+		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(p).Build()
+		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: membersFactory(
+			etcdmember.Member{ID: 1, Name: testStsName + "-0", Role: etcdmember.MemberRoleMember, Health: etcdmember.MemberHealthHealthy},
+			etcdmember.Member{ID: 2, Name: "etcd-source-0", Role: etcdmember.MemberRoleLeader, Health: etcdmember.MemberHealthHealthy},
+			etcdmember.Member{ID: 3, Name: "etcd-source-1", Role: etcdmember.MemberRoleMember, Health: etcdmember.MemberHealthUnknown},
+		)}
+
+		result, err := r.reconcilePodRollout(ctx, logr.Discard(), targetEtcd, targetSts)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(requeued(result)).To(BeTrue())
+		g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(p), &corev1.Pod{})).To(Succeed())
+	})
+
 	t.Run("does not delete while a previously deleted pod is still terminating", func(t *testing.T) {
 		g := NewWithT(t)
+		// p1 is the only outdated pod and is otherwise eligible; only the terminating p2 holds the rollout.
 		p0 := makeStsPod(testStsName+"-0", testStsNamespace, testRevNew, true)
-		p1 := makeStsPod(testStsName+"-1", testStsNamespace, testRevNew, true)
-		p2 := withDeletionTimestamp(makeStsPod(testStsName+"-2", testStsNamespace, testRevOld, false))
+		p1 := makeStsPod(testStsName+"-1", testStsNamespace, testRevOld, true)
+		p2 := withDeletionTimestamp(makeStsPod(testStsName+"-2", testStsNamespace, testRevNew, true))
 		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(p0, p1, p2).Build()
 		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: healthyFactory(3)}
 
 		result, err := r.reconcilePodRollout(ctx, logr.Discard(), etcd, sts)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(requeued(result)).To(BeTrue())
-		g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(p0), &corev1.Pod{})).To(Succeed())
 		g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(p1), &corev1.Pod{})).To(Succeed())
 	})
 
@@ -472,9 +601,10 @@ func TestReconcilePodRollout(t *testing.T) {
 		}
 	})
 
-	t.Run("maps a pod to its prefixed etcd member for the quorum check", func(t *testing.T) {
+	t.Run("uses the prefixed etcd member name for the quorum check", func(t *testing.T) {
 		g := NewWithT(t)
-		// The quorum check must resolve pod -> member via GetMemberName, else a prefixed cluster finds no member and stalls forever.
+		// With the prefix resolved, p0's restart leaves 1 of 3 voters healthy and must hold.
+		// Without it, p0 would look memberless and be deleted.
 		prefixedEtcd := &druidv1alpha1.Etcd{
 			ObjectMeta: metav1.ObjectMeta{Name: testStsName, Namespace: testStsNamespace},
 			Spec:       druidv1alpha1.EtcdSpec{Replicas: 3, MemberNamePrefix: ptr.To("pfx")},
@@ -483,25 +613,27 @@ func TestReconcilePodRollout(t *testing.T) {
 		p1 := makeStsPod(testStsName+"-1", testStsNamespace, testRevNew, true)
 		p2 := makeStsPod(testStsName+"-2", testStsNamespace, testRevNew, true)
 		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(p0, p1, p2).Build()
-		memberName := druidv1alpha1.GetMemberName(prefixedEtcd.Spec.MemberNamePrefix, p0.Name)
+		prefixed := func(pod *corev1.Pod) string {
+			return druidv1alpha1.GetMemberName(prefixedEtcd.Spec.MemberNamePrefix, pod.Name)
+		}
 		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: membersFactory(
-			etcdmember.Member{ID: 1, Name: memberName, Role: etcdmember.MemberRoleMember, Health: etcdmember.MemberHealthHealthy},
-			etcdmember.Member{ID: 2, Name: druidv1alpha1.GetMemberName(prefixedEtcd.Spec.MemberNamePrefix, p1.Name), Role: etcdmember.MemberRoleLeader, Health: etcdmember.MemberHealthHealthy},
-			etcdmember.Member{ID: 3, Name: druidv1alpha1.GetMemberName(prefixedEtcd.Spec.MemberNamePrefix, p2.Name), Role: etcdmember.MemberRoleMember, Health: etcdmember.MemberHealthHealthy},
+			etcdmember.Member{ID: 1, Name: prefixed(p0), Role: etcdmember.MemberRoleMember, Health: etcdmember.MemberHealthHealthy},
+			etcdmember.Member{ID: 2, Name: prefixed(p1), Role: etcdmember.MemberRoleLeader, Health: etcdmember.MemberHealthHealthy},
+			etcdmember.Member{ID: 3, Name: prefixed(p2), Role: etcdmember.MemberRoleMember, Health: etcdmember.MemberHealthUnknown},
 		)}
 
 		result, err := r.reconcilePodRollout(ctx, logr.Discard(), prefixedEtcd, sts)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(requeued(result)).To(BeTrue())
-		g.Expect(apierrors.IsNotFound(cl.Get(ctx, client.ObjectKeyFromObject(p0), &corev1.Pod{}))).To(BeTrue())
+		g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(p0), &corev1.Pod{})).To(Succeed())
 	})
 
-	t.Run("does not delete a pod that has no live etcd member", func(t *testing.T) {
+	t.Run("deletes an outdated pod that has no live etcd member", func(t *testing.T) {
 		g := NewWithT(t)
-		// The selected pod has no matching live member (e.g. mid-join). Fail closed.
-		p0 := makeStsPod(testStsName+"-0", testStsNamespace, testRevOld, true)
-		p1 := makeStsPod(testStsName+"-1", testStsNamespace, testRevNew, true)
-		p2 := makeStsPod(testStsName+"-2", testStsNamespace, testRevNew, true)
+		// A pod without a member (e.g. it never joined) cannot reduce the number of healthy voters.
+		p0 := makeStsPod(testStsName+"-0", testStsNamespace, testRevOld, false)
+		p1 := makeStsPod(testStsName+"-1", testStsNamespace, testRevOld, true)
+		p2 := makeStsPod(testStsName+"-2", testStsNamespace, testRevOld, true)
 		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(p0, p1, p2).Build()
 		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: membersFactory(
 			etcdmember.Member{ID: 2, Name: testStsName + "-1", Role: etcdmember.MemberRoleLeader, Health: etcdmember.MemberHealthHealthy},
@@ -511,7 +643,28 @@ func TestReconcilePodRollout(t *testing.T) {
 		result, err := r.reconcilePodRollout(ctx, logr.Discard(), etcd, sts)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(requeued(result)).To(BeTrue())
-		g.Expect(cl.Get(ctx, client.ObjectKeyFromObject(p0), &corev1.Pod{})).To(Succeed())
+		g.Expect(apierrors.IsNotFound(cl.Get(ctx, client.ObjectKeyFromObject(p0), &corev1.Pod{}))).To(BeTrue())
+		g.Expect(deletedPodCount(ctx, cl, p1, p2)).To(Equal(0))
+	})
+
+	t.Run("deletes a member that etcd reports unhealthy before a ready follower", func(t *testing.T) {
+		g := NewWithT(t)
+		// All pods are Ready in Kubernetes, but etcd already reports member-0 unhealthy.
+		// Restarting it keeps 2 healthy voters, while restarting a healthy follower would not.
+		p0 := makeStsPod(testStsName+"-0", testStsNamespace, testRevOld, true)
+		p1 := makeStsPod(testStsName+"-1", testStsNamespace, testRevOld, true)
+		p2 := makeStsPod(testStsName+"-2", testStsNamespace, testRevOld, true)
+		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(p0, p1, p2).Build()
+		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: membersFactory(
+			etcdmember.Member{ID: 1, Name: testStsName + "-0", Role: etcdmember.MemberRoleMember, Health: etcdmember.MemberHealthUnknown},
+			etcdmember.Member{ID: 2, Name: testStsName + "-1", Role: etcdmember.MemberRoleLeader, Health: etcdmember.MemberHealthHealthy},
+			etcdmember.Member{ID: 3, Name: testStsName + "-2", Role: etcdmember.MemberRoleMember, Health: etcdmember.MemberHealthHealthy},
+		)}
+
+		result, err := r.reconcilePodRollout(ctx, logr.Discard(), etcd, sts)
+		g.Expect(err).ToNot(HaveOccurred())
+		g.Expect(requeued(result)).To(BeTrue())
+		g.Expect(apierrors.IsNotFound(cl.Get(ctx, client.ObjectKeyFromObject(p0), &corev1.Pod{}))).To(BeTrue())
 	})
 
 	t.Run("does not delete when the member list fails", func(t *testing.T) {
@@ -535,8 +688,7 @@ func TestReconcilePodRollout(t *testing.T) {
 		p1 := makeStsPod(testStsName+"-1", testStsNamespace, testRevNew, true)
 		p2 := makeStsPod(testStsName+"-2", testStsNamespace, testRevNew, true)
 		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(p0, p1, p2).Build()
-		dialErrFactory := &etcdclientfake.Factory{CreateErr: fmt.Errorf("cannot dial")}
-		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: dialErrFactory}
+		r := &Reconciler{client: cl, logger: logr.Discard(), clientFactory: dialErrFactory()}
 
 		result, err := r.reconcilePodRollout(ctx, logr.Discard(), etcd, sts)
 		g.Expect(err).ToNot(HaveOccurred())
@@ -567,6 +719,12 @@ func deletedPodCount(ctx context.Context, cl client.Client, pods ...*corev1.Pod)
 // (<testStsName>-<ordinal>), so the quorum gate is transparent to the happy path.
 func healthyFactory(replicas int) *etcdclientfake.Factory {
 	return &etcdclientfake.Factory{Client: etcdclientfake.NewClient(testStsName, replicas)}
+}
+
+// dialErrFactory returns a fake etcd client factory that cannot create a client,
+// for tests that must hold without a member list or must not dial etcd at all.
+func dialErrFactory() *etcdclientfake.Factory {
+	return &etcdclientfake.Factory{CreateErr: fmt.Errorf("cannot dial")}
 }
 
 // membersFactory returns a fake etcd client factory reporting exactly the given

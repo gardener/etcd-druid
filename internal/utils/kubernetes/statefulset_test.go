@@ -604,15 +604,18 @@ func TestAreStatefulSetReplicasUpdated(t *testing.T) {
 		g.Expect(updated).To(BeFalse())
 	})
 
-	t.Run("OnDelete: terminating outdated pod leaves fewer than replicas -> false", func(_ *testing.T) {
-		// A single terminating outdated pod: non-terminating count is 0 < 3, so the
-		// rollout is NOT complete (the old behaviour wrongly returned true here).
+	t.Run("OnDelete: terminating pod at the update revision is not counted -> false", func(_ *testing.T) {
 		sts := onDeleteSTS("rev-2", 3)
-		terminating := stsPodOwned("p-terminating", "rev-1", sts)
+		terminating := stsPodOwned("p-2", "rev-2", sts)
 		now := metav1.Now()
 		terminating.DeletionTimestamp = &now
 		terminating.Finalizers = []string{"kubernetes"}
-		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(terminating).Build()
+		objs := []client.Object{
+			stsPodOwned("p-0", "rev-2", sts),
+			stsPodOwned("p-1", "rev-2", sts),
+			terminating,
+		}
+		cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(objs...).Build()
 		updated, err := AreStatefulSetReplicasUpdated(context.Background(), cl, sts)
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(updated).To(BeFalse())
@@ -659,6 +662,39 @@ func TestAreStatefulSetReplicasUpdated(t *testing.T) {
 		g.Expect(err).ToNot(HaveOccurred())
 		g.Expect(updated).To(BeFalse())
 	})
+}
+
+func TestGetCurrentReplicas(t *testing.T) {
+	tests := []struct {
+		name          string
+		strategy      appsv1.StatefulSetUpdateStrategyType
+		podRevisions  []string
+		wantReplicas  int32
+		statusCurrent int32
+	}{
+		{name: "RollingUpdate returns status.currentReplicas", strategy: appsv1.RollingUpdateStatefulSetStrategyType, podRevisions: []string{"rev-2", "rev-2", "rev-2"}, statusCurrent: 1, wantReplicas: 1},
+		{name: "OnDelete with all replicas updated returns updated replicas", strategy: appsv1.OnDeleteStatefulSetStrategyType, podRevisions: []string{"rev-2", "rev-2", "rev-2"}, statusCurrent: 0, wantReplicas: 3},
+		{name: "OnDelete mid-rollout returns status.currentReplicas", strategy: appsv1.OnDeleteStatefulSetStrategyType, podRevisions: []string{"rev-2", "rev-1", "rev-1"}, statusCurrent: 2, wantReplicas: 2},
+	}
+	t.Parallel()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+			sts := onDeleteSTS("rev-2", 3)
+			sts.Spec.UpdateStrategy.Type = tc.strategy
+			sts.Status.CurrentReplicas = tc.statusCurrent
+			sts.Status.UpdatedReplicas = 3
+			objs := make([]client.Object, 0, len(tc.podRevisions))
+			for i, revision := range tc.podRevisions {
+				objs = append(objs, stsPodOwned(fmt.Sprintf("p-%d", i), revision, sts))
+			}
+			cl := testutils.NewTestClientBuilder().WithScheme(kubernetes.Scheme).WithObjects(objs...).Build()
+			got, err := GetCurrentReplicas(context.Background(), cl, sts)
+			g.Expect(err).ToNot(HaveOccurred())
+			g.Expect(got).To(Equal(tc.wantReplicas))
+		})
+	}
 }
 
 func onDeleteSTS(updateRevision string, replicas int32) *appsv1.StatefulSet {

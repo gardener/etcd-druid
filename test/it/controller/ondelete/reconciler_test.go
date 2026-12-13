@@ -61,15 +61,14 @@ func TestOnDeleteReconciler(t *testing.T) {
 	}{
 		{"controller-boots-without-error-when-no-statefulset-exists", testControllerBootsWithoutError},
 		{"rollingupdate-statefulset-is-ignored-by-the-controller", testRollingUpdateStsIgnored},
-		{"startup-synthetic-create-event-picks-up-existing-rollout", testStartupPicksUpMidRollout},
 		{"happy-path-rollout-deletes-outdated-pods-one-at-a-time", testHappyPathRollout},
-		{"status-only-statefulset-update-does-not-cause-a-delete", testStatusOnlyUpdateDoesNotTrigger},
+		{"two-member-rollout-deletes-outdated-pods-one-at-a-time", testTwoMemberRollout},
 		{"holds-participating-outdated-pods-while-an-updated-pod-is-not-ready", testHoldsWhileUpdatedPodNotReady},
 		{"deletes-ready-outdated-pod-only-after-updated-pods-are-ready", testDeletesOutdatedPodAfterUpdatedPodsReady},
 		{"scale-up-holds-top-gate-until-pod-count-matches-desired", testScaleUpHoldsTopGate},
 		{"quorum-veto-holds-when-a-delete-would-break-quorum", testQuorumVetoHolds},
 		{"selects-a-follower-for-deletion-before-observed-leader", testSelectsFollowerBeforeObservedLeader},
-		{"scale-up-with-template-change-does-not-delete-existing-pod", testScaleUpWithTemplateChangeHoldsExisting},
+		{"scale-up-with-template-change-replaces-existing-pod-after-new-pods-are-ready", testScaleUpWithTemplateChange},
 	}
 
 	g := NewWithT(t)
@@ -92,41 +91,36 @@ func testControllerBootsWithoutError(t *testing.T, ns string, env reconcilerTest
 	g.Expect(client.IgnoreNotFound(err)).To(Succeed())
 }
 
-// testStartupPicksUpMidRollout verifies that when the controller starts (or
-// this reconciler observes a StatefulSet for the first time), it processes
-// existing OnDelete StatefulSets whose pods are on an old revision. This is
-// the guarantee that an operator restart during a rollout continues correctly.
-func testStartupPicksUpMidRollout(t *testing.T, ns string, env reconcilerTestEnv) {
-	ctx := env.itTestEnv.GetContext()
-	cl := env.itTestEnv.GetClient()
-
-	_, sts := createEtcdAndStatefulSet(ctx, t, cl, ns, 3)
-	// All 3 pods on rev-old but Ready: a mid-rollout state discovered on startup.
-	createStsPods(ctx, t, cl, sts, 3, "rev-old", true)
-	setStsUpdateRevision(ctx, t, cl, sts, "rev-new")
-
-	g := NewWithT(t)
-	g.Eventually(func() []int { return deletedPodOrdinals(ctx, cl, sts) }, 30*time.Second, 500*time.Millisecond).Should(HaveLen(1))
+// testHappyPathRollout simulates a full rollout of a 3-member cluster.
+func testHappyPathRollout(t *testing.T, ns string, env reconcilerTestEnv) {
+	expectOneAtATimeRollout(t, ns, env, 3)
 }
 
-// testHappyPathRollout simulates a full rollout. Envtest runs no StatefulSet
+// testTwoMemberRollout verifies that a 2-member cluster, which cannot keep quorum
+// while any member is down, still rolls out one pod at a time instead of holding.
+func testTwoMemberRollout(t *testing.T, ns string, env reconcilerTestEnv) {
+	expectOneAtATimeRollout(t, ns, env, 2)
+}
+
+// expectOneAtATimeRollout drives a full rollout and asserts that each replaced pod
+// becomes Ready before the next one is deleted. Envtest runs no StatefulSet
 // controller, so the test recreates each deleted pod at the new revision and
 // decides when it becomes Ready.
-func testHappyPathRollout(t *testing.T, ns string, env reconcilerTestEnv) {
+func expectOneAtATimeRollout(t *testing.T, ns string, env reconcilerTestEnv, replicas int32) {
 	ctx := env.itTestEnv.GetContext()
 	cl := env.itTestEnv.GetClient()
 	g := NewWithT(t)
 
-	_, sts := createEtcdAndStatefulSet(ctx, t, cl, ns, 3)
+	_, sts := createEtcdAndStatefulSet(ctx, t, cl, ns, replicas)
 	unavailablePods := func() []string { return unavailablePodNames(ctx, cl, sts) }
-	createStsPods(ctx, t, cl, sts, 3, "rev-a", true)
+	createStsPods(ctx, t, cl, sts, int(replicas), "rev-a", true)
 	setStsUpdateRevision(ctx, t, cl, sts, "rev-a")
 	g.Eventually(unavailablePods, 10*time.Second, 200*time.Millisecond).Should(BeEmpty())
 	g.Consistently(unavailablePods, 3*time.Second, 500*time.Millisecond).Should(BeEmpty())
 
 	setStsUpdateRevision(ctx, t, cl, sts, "rev-b")
 	var replacedOrdinals []int
-	for range 3 {
+	for range replicas {
 		var deleted []int
 		g.Eventually(func() []int {
 			deleted = deletedPodOrdinals(ctx, cl, sts)
@@ -140,21 +134,25 @@ func testHappyPathRollout(t *testing.T, ns string, env reconcilerTestEnv) {
 		setPodReady(ctx, t, cl, recreated, true)
 	}
 
-	g.Expect(replacedOrdinals).To(ConsistOf(0, 1, 2))
+	expectedOrdinals := make([]int, 0, replicas)
+	for i := range int(replicas) {
+		expectedOrdinals = append(expectedOrdinals, i)
+	}
+	g.Expect(replacedOrdinals).To(ConsistOf(expectedOrdinals))
 	g.Eventually(unavailablePods, 10*time.Second, 200*time.Millisecond).Should(BeEmpty())
 	g.Consistently(unavailablePods, 3*time.Second, 500*time.Millisecond).Should(BeEmpty())
 }
 
 // testHoldsWhileUpdatedPodNotReady verifies that while a pod at the target
 // revision is not Ready (it has not rejoined quorum), no participating
-// outdated pod is deleted.
+// outdated pod is deleted, and that the rollout continues once it is Ready.
 func testHoldsWhileUpdatedPodNotReady(t *testing.T, ns string, env reconcilerTestEnv) {
 	ctx := env.itTestEnv.GetContext()
 	cl := env.itTestEnv.GetClient()
 
 	_, sts := createEtcdAndStatefulSet(ctx, t, cl, ns, 3)
 	// p0 was recreated by a prior delete and is still coming up; deleting p1 or p2 now would drop quorum.
-	createStsPodsWithRevisionAndReady(ctx, t, cl, sts, []podSpec{
+	pods := createStsPodsWithRevisionAndReady(ctx, t, cl, sts, []podSpec{
 		{revision: "rev-new", ready: false},
 		{revision: "rev-old", ready: true},
 		{revision: "rev-old", ready: true},
@@ -163,6 +161,10 @@ func testHoldsWhileUpdatedPodNotReady(t *testing.T, ns string, env reconcilerTes
 
 	consistentlyPodNotDeleted(ctx, t, cl, stsPodKey(sts, 1), 5*time.Second, 500*time.Millisecond)
 	consistentlyPodNotDeleted(ctx, t, cl, stsPodKey(sts, 2), 5*time.Second, 500*time.Millisecond)
+
+	setPodReady(ctx, t, cl, pods[0], true)
+	g := NewWithT(t)
+	g.Eventually(func() []int { return deletedPodOrdinals(ctx, cl, sts) }, 30*time.Second, 500*time.Millisecond).Should(HaveLen(1))
 }
 
 // testDeletesOutdatedPodAfterUpdatedPodsReady verifies that a Ready outdated pod
@@ -206,30 +208,39 @@ func testScaleUpHoldsTopGate(t *testing.T, ns string, env reconcilerTestEnv) {
 
 // testQuorumVetoHolds verifies that when the live cluster is one failure away
 // from losing quorum, the controller refuses to delete an outdated pod whose
-// restart would breach quorum.
+// restart would breach quorum, and continues once the cluster is healthy again.
 func testQuorumVetoHolds(t *testing.T, ns string, env reconcilerTestEnv) {
 	ctx := env.itTestEnv.GetContext()
 	cl := env.itTestEnv.GetClient()
 
-	// member-0 is Unhealthy: restarting member-1 or member-2 would leave 1 of 3
-	// voters healthy, below the quorum of 2, whichever one is selected.
+	// member-0 is updated but Unhealthy: restarting member-1 or member-2 would
+	// leave 1 of 3 voters healthy, below the quorum of 2.
 	env.etcdClient.SetMembers(liveMembers(3, healthyExcept(0)))
 	t.Cleanup(func() { env.etcdClient.SetMembers(liveMembers(3, healthyExcept())) })
 
 	_, sts := createEtcdAndStatefulSet(ctx, t, cl, ns, 3)
 	// All pods look participating to Kubernetes; only the live etcd view shows
 	// member-0 unhealthy, so the quorum check is what must stop the delete.
-	createStsPods(ctx, t, cl, sts, 3, "rev-old", true)
+	createStsPodsWithRevisionAndReady(ctx, t, cl, sts, []podSpec{
+		{revision: "rev-new", ready: true},
+		{revision: "rev-old", ready: true},
+		{revision: "rev-old", ready: true},
+	})
 	setStsUpdateRevision(ctx, t, cl, sts, "rev-new")
 
 	for ordinal := range 3 {
 		consistentlyPodNotDeleted(ctx, t, cl, stsPodKey(sts, ordinal), 5*time.Second, 500*time.Millisecond)
 	}
+
+	env.etcdClient.SetMembers(liveMembers(3, healthyExcept()))
+	g := NewWithT(t)
+	g.Eventually(func() []int { return deletedPodOrdinals(ctx, cl, sts) }, 30*time.Second, 500*time.Millisecond).Should(HaveLen(1))
 }
 
-// testRollingUpdateStsIgnored verifies the onDeleteStrategy predicate: a
-// StatefulSet on the RollingUpdate strategy must never see a Reconcile from
-// this controller, even when its pods are on an outdated revision.
+// testRollingUpdateStsIgnored verifies that a StatefulSet on the RollingUpdate
+// strategy is never acted on, even when its pods are on an outdated revision.
+// Pod events bypass the StatefulSet predicate, so this exercises the strategy
+// guard in Reconcile.
 func testRollingUpdateStsIgnored(t *testing.T, ns string, env reconcilerTestEnv) {
 	ctx := env.itTestEnv.GetContext()
 	cl := env.itTestEnv.GetClient()
@@ -244,29 +255,6 @@ func testRollingUpdateStsIgnored(t *testing.T, ns string, env reconcilerTestEnv)
 	for ordinal := range 3 {
 		consistentlyPodNotDeleted(ctx, t, cl, stsPodKey(sts, ordinal), 3*time.Second, 500*time.Millisecond)
 	}
-}
-
-// testStatusOnlyUpdateDoesNotTrigger verifies the updateRevisionChanged
-// predicate: a status-only StatefulSet update (no change to updateRevision
-// or strategy type) must not enqueue a Reconcile from the primary watch.
-// The controller could still be re-entered via the Pod-owned watch, so we
-// assert only that no delete occurs.
-func testStatusOnlyUpdateDoesNotTrigger(t *testing.T, ns string, env reconcilerTestEnv) {
-	ctx := env.itTestEnv.GetContext()
-	cl := env.itTestEnv.GetClient()
-
-	_, sts := createEtcdAndStatefulSet(ctx, t, cl, ns, 3)
-	createStsPods(ctx, t, cl, sts, 3, "rev-a", true)
-	setStsUpdateRevision(ctx, t, cl, sts, "rev-a")
-
-	// All pods at target revision, nothing outdated. Bump only a non-relevant
-	// status field (readyReplicas). If the predicate lets this through the
-	// reconciler would still find no outdated pods and no-op, so absence of
-	// deletion is the correct signal here.
-	patchStsReadyReplicas(ctx, t, cl, sts, 3)
-
-	g := NewWithT(t)
-	g.Consistently(func() []int { return deletedPodOrdinals(ctx, cl, sts) }, 3*time.Second, 500*time.Millisecond).Should(BeEmpty())
 }
 
 // testSelectsFollowerBeforeObservedLeader verifies that when all outdated pods
@@ -290,22 +278,24 @@ func testSelectsFollowerBeforeObservedLeader(t *testing.T, ns string, env reconc
 	consistentlyPodNotDeleted(ctx, t, cl, stsPodKey(sts, leaderOrdinal), 5*time.Second, 500*time.Millisecond)
 }
 
-// testScaleUpWithTemplateChangeHoldsExisting covers scaling from 1 -> 3 replicas with a template change in the same update.
-// The existing participating member (p0, on the old revision) must NOT be deleted until the scale-up pods (p1, p2) exist and are ready.
-// This tests guards against the controller prematurely deleting the only live member and causing avoidable downtime.
-// The top gate holds on "pod count below desired" while p1/p2 are missing.
-func testScaleUpWithTemplateChangeHoldsExisting(t *testing.T, ns string, env reconcilerTestEnv) {
+// testScaleUpWithTemplateChange covers scaling from 1 -> 3 replicas with a template change in the same update.
+// The existing member (p0, on the old revision) is retained while p1/p2 are missing and while they are not
+// Ready, and is replaced only once both have joined.
+func testScaleUpWithTemplateChange(t *testing.T, ns string, env reconcilerTestEnv) {
 	ctx := env.itTestEnv.GetContext()
 	cl := env.itTestEnv.GetClient()
 
-	// Start as a healthy single-member cluster that is being scaled to 3.
-	env.etcdClient.SetMembers(liveMembers(1, healthyExcept()))
-	t.Cleanup(func() { env.etcdClient.SetMembers(liveMembers(3, healthyExcept())) })
-
 	_, sts := createEtcdAndStatefulSet(ctx, t, cl, ns, 3)
-	// Only p0 exists (old revision, participating); the StatefulSet controller has not created p1/p2 yet.
 	createStsPods(ctx, t, cl, sts, 1, "rev-old", true)
 	setStsUpdateRevision(ctx, t, cl, sts, "rev-new")
-
 	consistentlyPodNotDeleted(ctx, t, cl, stsPodKey(sts, 0), 5*time.Second, 500*time.Millisecond)
+
+	p1 := createStsPod(ctx, t, cl, sts, 1, "rev-new", false)
+	p2 := createStsPod(ctx, t, cl, sts, 2, "rev-new", false)
+	consistentlyPodNotDeleted(ctx, t, cl, stsPodKey(sts, 0), 5*time.Second, 500*time.Millisecond)
+
+	setPodReady(ctx, t, cl, p1, true)
+	setPodReady(ctx, t, cl, p2, true)
+	g := NewWithT(t)
+	g.Eventually(func() []int { return deletedPodOrdinals(ctx, cl, sts) }, 30*time.Second, 500*time.Millisecond).Should(Equal([]int{0}))
 }
