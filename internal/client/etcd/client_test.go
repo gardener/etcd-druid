@@ -412,19 +412,26 @@ func TestGetClientEndpoints(t *testing.T) {
 		},
 	}
 
+	// TODO(@CaptainIRS): remove the deprecated=true variant once the deprecated spec.externallyManagedMemberAddresses field is removed.
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			g := NewWithT(t)
-			etcd := &druidv1alpha1.Etcd{
-				ObjectMeta: metav1.ObjectMeta{Name: memberClientEtcdName, Namespace: memberClientNamespace},
-				Spec: druidv1alpha1.EtcdSpec{
-					ExternallyManagedMemberAddresses: tc.addresses,
-					Etcd:                             druidv1alpha1.EtcdConfig{ClientPort: tc.port},
-				},
-			}
-			g.Expect(getClientEndpoints(etcd, tc.scheme)).To(Equal(tc.want))
-		})
+		for _, deprecated := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/deprecated=%t", tc.name, deprecated), func(t *testing.T) {
+				t.Parallel()
+				g := NewWithT(t)
+				etcd := &druidv1alpha1.Etcd{
+					ObjectMeta: metav1.ObjectMeta{Name: memberClientEtcdName, Namespace: memberClientNamespace},
+					Spec: druidv1alpha1.EtcdSpec{
+						Etcd: druidv1alpha1.EtcdConfig{ClientPort: tc.port},
+					},
+				}
+				if deprecated {
+					etcd.Spec.ExternallyManagedMemberAddresses = tc.addresses
+				} else if tc.addresses != nil {
+					etcd.Spec.Etcd.ExternallyManagedMembers = &druidv1alpha1.ExternallyManagedMembersConfig{Addresses: tc.addresses}
+				}
+				g.Expect(getClientEndpoints(etcd, tc.scheme)).To(Equal(tc.want))
+			})
+		}
 	}
 }
 
