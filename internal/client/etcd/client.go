@@ -118,7 +118,7 @@ func (f *clientFactory) NewClient(ctx context.Context, k8sClient client.Client, 
 }
 
 func getClientEndpoints(etcd *druidv1alpha1.Etcd, scheme string) []string {
-	hostnames := etcd.Spec.ExternallyManagedMemberAddresses
+	hostnames := druidv1alpha1.GetExternallyManagedMemberAddresses(etcd)
 	if druidv1alpha1.ArePodsManagedByEtcdDruid(etcd) {
 		hostnames = []string{druidv1alpha1.GetClientHostname(etcd)}
 	}
