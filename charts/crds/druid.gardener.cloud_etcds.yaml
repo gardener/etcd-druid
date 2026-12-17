@@ -4713,6 +4713,10 @@ spec:
             - message: spec.externallyManagedMemberAddresses and spec.etcd.externallyManagedMembers
                 cannot both be set
               rule: '!has(self.externallyManagedMemberAddresses) || !has(self.etcd.externallyManagedMembers)'
+            - message: etcd.spec.runAsRoot can only be set to true when externally
+                managed members are configured
+              rule: '!has(self.runAsRoot) || !self.runAsRoot || has(self.etcd.externallyManagedMembers)
+                || has(self.externallyManagedMemberAddresses)'
           status:
             description: EtcdStatus defines the observed state of Etcd.
             properties:
