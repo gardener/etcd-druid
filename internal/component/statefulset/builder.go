@@ -403,7 +403,10 @@ func (b *stsBuilder) getEtcdContainer() corev1.Container {
 }
 
 func (b *stsBuilder) getBackupRestoreContainer() (corev1.Container, error) {
-	env, err := utils.GetBackupRestoreContainerEnvVars(b.etcd)
+	// User-specified env vars come first so that, for duplicate names, the ones set by druid (which come later) take precedence.
+	env := append([]corev1.EnvVar{}, b.etcd.Spec.Backup.EnvVar...)
+
+	backupRestoreEnv, err := utils.GetBackupRestoreContainerEnvVars(b.etcd)
 	if err != nil {
 		return corev1.Container{}, err
 	}
@@ -411,8 +414,8 @@ func (b *stsBuilder) getBackupRestoreContainer() (corev1.Container, error) {
 	if err != nil {
 		return corev1.Container{}, err
 	}
+	env = append(env, backupRestoreEnv...)
 	env = append(env, providerEnv...)
-	env = append(env, b.etcd.Spec.Backup.EnvVar...)
 
 	return corev1.Container{
 		Name:            common.ContainerNameEtcdBackupRestore,
