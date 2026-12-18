@@ -9,6 +9,10 @@ set -o pipefail
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
 KIND_CONFIG_DIR="${SCRIPT_DIR}/kind"
+# renovate: datasource=docker
+KIND_NODE_IMAGE="kindest/node:v1.32.0@sha256:c48c62eac5da28cdadcf560d1d8616cfa6783b58f0d94cf63ad1bf49600cb027"
+# renovate: datasource=docker
+LOCAL_REGISTRY_IMAGE="registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373"
 CLUSTER_NAME="etcd-druid-e2e"
 DEPLOY_REGISTRY=true
 FEATURE_GATES=()
@@ -83,10 +87,10 @@ kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 nodes:
 - role: control-plane
-  image: kindest/node:v1.32.0
+  image: ${KIND_NODE_IMAGE}
   extraPortMappings:
-  - containerPort: 4566
-    hostPort: 4566
+  - containerPort: 9297
+    hostPort: 9297
     protocol: TCP
   - containerPort: 10000
     hostPort: 10000
@@ -125,7 +129,7 @@ function create_local_docker_registry_container() {
     docker run \
       -d --restart=always -p "127.0.0.1:${REG_PORT}:5000" \
       --network bridge --name "${REG_NAME}" \
-      registry:2
+      "${LOCAL_REGISTRY_IMAGE}"
   fi
 }
 
