@@ -53,9 +53,19 @@ export PATH := $(abspath $(TOOLS_BIN_DIR)):$(PATH)
 # Use this function to get the version of a go module from go.mod
 version_gomod = $(shell go list -mod=mod -f '{{ .Version }}' -m $(1))
 
+# Use this "function" to add a version file as a prerequisite for a tool target, so that the tool is re-installed
+# whenever its pinned version changes, e.g.:
+#   $(KUBECTL): $(call tool_version_file,$(KUBECTL),$(KUBECTL_VERSION))
+tool_version_file = $(TOOLS_BIN_DIR)/.version_$(subst $(TOOLS_BIN_DIR)/,,$(1))_$(2)
+
+# Creates the given version file and removes any version file left over from a previous version of the same tool.
+$(TOOLS_BIN_DIR)/.version_%:
+	@version_file=$@; rm -f $${version_file%_*}*
+	@touch $@
+
 .PHONY: clean-tools-bin
 clean-tools-bin:
-	rm -rf $(TOOLS_BIN_DIR)/*
+	rm -rf $(TOOLS_BIN_DIR)/* $(TOOLS_BIN_DIR)/.version_*
 
 #########################################
 # Tools                                 #
@@ -115,7 +125,7 @@ $(VGOPATH):
 $(GO_ADD_LICENSE):
 	GOBIN=$(abspath $(TOOLS_BIN_DIR)) go install github.com/google/addlicense@$(GO_ADD_LICENSE_VERSION)
 
-$(KUBECTL):
+$(KUBECTL): $(call tool_version_file,$(KUBECTL),$(KUBECTL_VERSION))
 	curl -fLo $(KUBECTL) --retry 5 --retry-delay 5 https://dl.k8s.io/release/$(KUBECTL_VERSION)/bin/$(SYSTEM_NAME)/$(SYSTEM_ARCH)/kubectl
 	chmod +x $(KUBECTL)
 
