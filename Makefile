@@ -122,6 +122,9 @@ test-unit: $(GINKGO)
 	./internal/controller/etcdopstask/... \
 	./internal/controller/secret/... \
 	./internal/controller/compaction/... \
+	./internal/controller/ondelete/... \
+	./internal/client/... \
+	./internal/etcd/... \
 	./internal/component/... \
 	./internal/errors/... \
 	./internal/store/... \
@@ -171,11 +174,17 @@ test-e2e: $(KUBECTL) $(HELM) $(SKAFFOLD)
 ci-e2e-kind: $(GINKGO) $(YQ) $(KIND) $(KUBECTL)
 	@BUCKET_NAME=$(BUCKET_NAME) PROVIDERS=$(PROVIDERS) $(HACK_DIR)/ci-e2e-kind.sh
 
+# Same as ci-e2e-kind but deploys with the QuorumAwareUpdates feature gate enabled
+# and runs the OnDelete e2e tests (TestOnDelete*) in test/e2e/controller.
+.PHONY: ci-e2e-kind-ondelete
+ci-e2e-kind-ondelete: $(GINKGO) $(YQ) $(KIND)
+	@BUCKET_NAME=$(BUCKET_NAME) PROVIDERS=$(PROVIDERS) $(HACK_DIR)/ci-e2e-kind-ondelete.sh
+
 .PHONY: clean-e2e-test-resources
 clean-e2e-test-resources: $(KUBECTL)
 	@rm -rf $(REPO_ROOT)/test/e2e/controller/pki-resources/*
 	@rm -rf $(REPO_ROOT)/test/e2e/controller/etcdopstask/pki-resources/*
-	@kubectl get ns -o custom-columns=":metadata.name" --no-headers | grep -E '^(etcd-e2e|eot-e2e)-' |  xargs --no-run-if-empty kubectl delete ns
+	@kubectl get ns -o custom-columns=":metadata.name" --no-headers | grep -E '^(etcd-e2e|eot-e2e|ondel-e2e)-' |  xargs --no-run-if-empty kubectl delete ns
 # Rules related to binary build, Docker image build and release
 # -------------------------------------------------------------------------
 # Build manager binary

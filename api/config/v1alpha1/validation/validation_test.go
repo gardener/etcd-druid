@@ -633,6 +633,56 @@ func TestValidateSecretControllerConfiguration(t *testing.T) {
 	}
 }
 
+func TestValidateOnDeleteControllerConfiguration(t *testing.T) {
+	tests := []struct {
+		name           string
+		concurrentSync *int
+		expectedErrors int
+		matcher        gomegatypes.GomegaMatcher
+	}{
+		{
+			name:           "should allow default ondelete controller configuration",
+			expectedErrors: 0,
+		},
+		{
+			name:           "should allow concurrent syncs greater than zero",
+			concurrentSync: ptr.To(1),
+			expectedErrors: 0,
+		},
+		{
+			name:           "should forbid concurrent syncs equal to zero",
+			concurrentSync: ptr.To(0),
+			expectedErrors: 1,
+			matcher:        ConsistOf(PointTo(MatchFields(IgnoreExtras, Fields{"Type": Equal(field.ErrorTypeInvalid), "Field": Equal("controllers.onDelete.concurrentSyncs")}))),
+		},
+		{
+			name:           "should forbid concurrent syncs less than zero",
+			concurrentSync: ptr.To(-1),
+			expectedErrors: 1,
+			matcher:        ConsistOf(PointTo(MatchFields(IgnoreExtras, Fields{"Type": Equal(field.ErrorTypeInvalid), "Field": Equal("controllers.onDelete.concurrentSyncs")}))),
+		},
+	}
+
+	fldPath := field.NewPath("controllers.onDelete")
+	t.Parallel()
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+			controllerConfig := &druidconfigv1alpha1.OnDeleteControllerConfiguration{}
+			druidconfigv1alpha1.SetDefaults_OnDeleteControllerConfiguration(controllerConfig)
+			if test.concurrentSync != nil {
+				controllerConfig.ConcurrentSyncs = test.concurrentSync
+			}
+			actualErrList := validateOnDeleteControllerConfiguration(*controllerConfig, fldPath)
+			g.Expect(len(actualErrList)).To(Equal(test.expectedErrors))
+			if test.matcher != nil {
+				g.Expect(actualErrList).To(test.matcher)
+			}
+		})
+	}
+}
+
 func TestValidateEtcdComponentProtectionWebhookConfiguration(t *testing.T) {
 	tests := []struct {
 		name                                 string

@@ -54,7 +54,7 @@ func (r *Reconciler) mutateETCDStatusWithMemberStatusAndConditions(ctx component
 	return ctrlutils.ContinueReconcile()
 }
 
-func (r *Reconciler) inspectStatefulSetAndMutateETCDStatus(ctx component.OperatorContext, etcd *druidv1alpha1.Etcd, _ logr.Logger) ctrlutils.ReconcileStepResult {
+func (r *Reconciler) inspectStatefulSetAndMutateETCDStatus(ctx component.OperatorContext, etcd *druidv1alpha1.Etcd, logger logr.Logger) ctrlutils.ReconcileStepResult {
 	sts, err := kubernetes.GetStatefulSet(ctx, r.client, etcd)
 	if err != nil {
 		return ctrlutils.ReconcileWithError(err)
@@ -70,11 +70,21 @@ func (r *Reconciler) inspectStatefulSetAndMutateETCDStatus(ctx component.Operato
 		if etcd.Status.ObservedGeneration == nil || *etcd.Status.ObservedGeneration != etcd.Generation {
 			expectedReplicas = *sts.Spec.Replicas
 		}
-		etcd.Status.CurrentReplicas = sts.Status.CurrentReplicas
+		currentReplicas, err := kubernetes.GetCurrentReplicas(ctx, r.client, sts)
+		if err != nil {
+			return ctrlutils.ReconcileWithError(err)
+		}
+		etcd.Status.CurrentReplicas = currentReplicas
 		etcd.Status.ReadyReplicas = sts.Status.ReadyReplicas
-		etcd.Status.Replicas = sts.Status.CurrentReplicas
+		etcd.Status.Replicas = currentReplicas
 		if druidv1alpha1.ArePodsManagedByEtcdDruid(etcd) {
-			ready, _ := kubernetes.IsStatefulSetReady(expectedReplicas, sts)
+			ready, notReadyReason, err := kubernetes.IsStatefulSetReady(ctx, r.client, expectedReplicas, sts)
+			if err != nil {
+				return ctrlutils.ReconcileWithError(err)
+			}
+			if !ready {
+				logger.Info("StatefulSet is not ready", "statefulSet", sts.Name, "reason", notReadyReason)
+			}
 			etcd.Status.Ready = &ready
 		} else {
 			allMembersReady := false
