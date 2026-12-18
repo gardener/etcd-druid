@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	. "github.com/onsi/gomega"
@@ -88,21 +89,38 @@ func TestGetExistingResourceNames(t *testing.T) {
 // ----------------------------------- Sync -----------------------------------
 func TestSync(t *testing.T) {
 	testCases := []struct {
-		name             string
-		disableAutoMount bool
-		createErr        *apierrors.StatusError
-		expectedErr      *druiderr.DruidError
+		name                         string
+		disableAutoMount             bool
+		automountServiceAccountToken *bool
+		createErr                    *apierrors.StatusError
+		expectedErr                  *druiderr.DruidError
+		expectedAutomount            bool
 	}{
 		{
-			name: "create service account when none exists",
+			name:              "create service account when none exists (operator default: automount enabled)",
+			expectedAutomount: true,
 		},
 		{
-			name:             "create service account with disabled auto mount",
-			disableAutoMount: true,
+			name:              "create service account with operator-level disabled auto mount",
+			disableAutoMount:  true,
+			expectedAutomount: false,
 		},
 		{
-			name:      "should return err when client create fails",
-			createErr: testutils.TestAPIInternalErr,
+			name:                         "CR override enables automount when operator disabled it",
+			disableAutoMount:             true,
+			automountServiceAccountToken: ptr.To(true),
+			expectedAutomount:            true,
+		},
+		{
+			name:                         "CR override disables automount when operator enabled it",
+			disableAutoMount:             false,
+			automountServiceAccountToken: ptr.To(false),
+			expectedAutomount:            false,
+		},
+		{
+			name:              "should return err when client create fails",
+			createErr:         testutils.TestAPIInternalErr,
+			expectedAutomount: true,
 			expectedErr: &druiderr.DruidError{
 				Code:      ErrSyncServiceAccount,
 				Cause:     testutils.TestAPIInternalErr,
@@ -117,6 +135,7 @@ func TestSync(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			etcd := testutils.EtcdBuilderWithDefaults(testutils.TestEtcdName, testutils.TestNamespace).Build()
+			etcd.Spec.AutomountServiceAccountToken = tc.automountServiceAccountToken
 			cl := testutils.CreateTestFakeClientForObjects(nil, tc.createErr, nil, nil, nil, getObjectKey(etcd.ObjectMeta))
 			operator := New(cl, tc.disableAutoMount)
 			opCtx := component.NewOperatorContext(context.Background(), logr.Discard(), uuid.NewString())
@@ -128,7 +147,7 @@ func TestSync(t *testing.T) {
 			} else {
 				g.Expect(getErr).To(BeNil())
 				g.Expect(latestSA).ToNot(BeNil())
-				matchServiceAccount(g, etcd, *latestSA, tc.disableAutoMount)
+				matchServiceAccount(g, etcd, *latestSA, !tc.expectedAutomount)
 			}
 		})
 	}

@@ -72,8 +72,14 @@ func (r _resource) PreSync(_ component.OperatorContext, _ *druidv1alpha1.Etcd) e
 func (r _resource) Sync(ctx component.OperatorContext, etcd *druidv1alpha1.Etcd) error {
 	objectKey := getObjectKey(etcd.ObjectMeta)
 	sa := emptyServiceAccount(objectKey)
+
+	autoMount := !r.disableAutoMount
+	if etcd.Spec.AutomountServiceAccountToken != nil {
+		autoMount = *etcd.Spec.AutomountServiceAccountToken
+	}
+
 	opResult, err := controllerutil.CreateOrPatch(ctx, r.client, sa, func() error {
-		buildResource(etcd, sa, !r.disableAutoMount)
+		buildResource(etcd, sa, autoMount)
 		return nil
 	})
 	if err != nil {

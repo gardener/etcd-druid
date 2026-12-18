@@ -76,6 +76,15 @@ spec:
                 description: Annotations defines the annotations to be applied to
                   the etcd pods backing the etcd cluster.
                 type: object
+              automountServiceAccountToken:
+                description: |-
+                  AutomountServiceAccountToken controls whether the service account token
+                  is automatically mounted into the etcd pods.
+
+                  When set, this value overrides the operator-level setting
+                  (DisableEtcdServiceAccountAutomount) for this particular Etcd resource.
+                  When unset, the operator-level setting is used.
+                type: boolean
               backup:
                 description: BackupSpec defines parameters associated with the full
                   and delta snapshots of etcd.

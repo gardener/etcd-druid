@@ -96,6 +96,7 @@ spec:
     #   effect: NoSchedule
 
   replicas: 3
+  # automountServiceAccountToken: true
   # priorityClassName: priority-class-name
   # storageClass: default
   # storageCapacity: 10Gi
