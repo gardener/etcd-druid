@@ -168,7 +168,7 @@ test-e2e: $(KUBECTL) $(HELM) $(SKAFFOLD)
 # e.g. TEST_PATH=controller/etcdopstask. Default: all e2e tests.
 # Set env var GO_TEST_ARGS to pass additional args to go test command, like `-run <TestName> -count=1 -v`.
 .PHONY: ci-e2e-kind
-ci-e2e-kind: $(GINKGO) $(YQ) $(KIND)
+ci-e2e-kind: $(GINKGO) $(YQ) $(KIND) $(KUBECTL)
 	@BUCKET_NAME=$(BUCKET_NAME) PROVIDERS=$(PROVIDERS) $(HACK_DIR)/ci-e2e-kind.sh
 
 .PHONY: clean-e2e-test-resources
@@ -216,7 +216,7 @@ override CLUSTER_NAME = etcd-druid-e2e
 endif
 
 .PHONY: kind-up
-kind-up: $(KIND)
+kind-up: $(KIND) $(KUBECTL)
 	@$(HACK_DIR)/kind-up.sh --cluster-name $(CLUSTER_NAME)
 	@printf "\n\033[0;33m📌 NOTE: To target the newly created KinD cluster, please run the following command:\n\n    export KUBECONFIG=$(KUBECONFIG_PATH)\n\033[0m\n"
 
@@ -236,7 +236,7 @@ endif
 # While preparing helm charts, it will by default attempt to get the k8s version by invoking kubectl command assuming that you are already connected to a k8s cluster.
 # If you wish to specify a specific k8s version, then set K8S_VERSION environment variable to a value of your choice.
 .PHONY: prepare-helm-charts
-prepare-helm-charts:
+prepare-helm-charts: $(KUBECTL)
 ifeq ($(strip $(K8S_VERSION)),)
 	@$(HACK_DIR)/prepare-chart-resources.sh --namespace $(NAMESPACE) --cert-expiry $(CERT_EXPIRY_DAYS)
 else
