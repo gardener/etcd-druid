@@ -334,6 +334,140 @@ func TestMissingResourcePartOfLabel(t *testing.T) {
 	g.Expect(response.Result.Message).To(Equal(fmt.Sprintf("resource: %v  is not part of any Etcd, skipping validations", client.ObjectKey{Name: testObjectName, Namespace: testNamespace})))
 }
 
+func TestHandleUpdateWithProtectionLabelChanges(t *testing.T) {
+	managedLabels := map[string]string{druidv1alpha1.LabelManagedByKey: druidv1alpha1.LabelManagedByValue, druidv1alpha1.LabelPartOfKey: testEtcdName}
+	labelChangeDeniedMessage := fmt.Sprintf("changing labels %s and %s of managed resources is not allowed", druidv1alpha1.LabelManagedByKey, druidv1alpha1.LabelPartOfKey)
+
+	testCases := []struct {
+		name                  string
+		emptyObj              runtime.Object
+		kind                  metav1.GroupVersionKind
+		userName              string
+		useEtcdServiceAccount bool
+		etcdAnnotations       map[string]string
+		oldLabels             map[string]string
+		newLabels             map[string]string
+		expectedAllowed       bool
+		expectedMessage       string
+		expectedCode          int32
+	}{
+		{
+			name:            "Should reject when managed-by label is removed by a non-exempt user",
+			emptyObj:        &appsv1.StatefulSet{},
+			kind:            statefulSetGVK,
+			userName:        testUserName,
+			oldLabels:       managedLabels,
+			newLabels:       map[string]string{druidv1alpha1.LabelPartOfKey: testEtcdName},
+			expectedAllowed: false,
+			expectedMessage: labelChangeDeniedMessage,
+			expectedCode:    http.StatusForbidden,
+		},
+		{
+			name:            "Should reject when part-of label is changed to a non-existent Etcd by a non-exempt user",
+			emptyObj:        &appsv1.StatefulSet{},
+			kind:            statefulSetGVK,
+			userName:        testUserName,
+			oldLabels:       managedLabels,
+			newLabels:       map[string]string{druidv1alpha1.LabelManagedByKey: druidv1alpha1.LabelManagedByValue, druidv1alpha1.LabelPartOfKey: "does-not-exist"},
+			expectedAllowed: false,
+			expectedMessage: labelChangeDeniedMessage,
+			expectedCode:    http.StatusForbidden,
+		},
+		{
+			name:            "Should reject when protection labels are removed by an exempt service account",
+			emptyObj:        &appsv1.StatefulSet{},
+			kind:            statefulSetGVK,
+			userName:        exemptServiceAccounts[0],
+			oldLabels:       managedLabels,
+			newLabels:       nil,
+			expectedAllowed: false,
+			expectedMessage: labelChangeDeniedMessage,
+			expectedCode:    http.StatusForbidden,
+		},
+		{
+			name:                  "Should reject when protection labels on a lease are removed by the etcd member service account",
+			emptyObj:              &coordinationv1.Lease{},
+			kind:                  leaseGVK,
+			useEtcdServiceAccount: true,
+			oldLabels:             managedLabels,
+			newLabels:             nil,
+			expectedAllowed:       false,
+			expectedMessage:       labelChangeDeniedMessage,
+			expectedCode:          http.StatusForbidden,
+		},
+		{
+			name:            "Should allow when protection labels are removed by etcd-druid",
+			emptyObj:        &appsv1.StatefulSet{},
+			kind:            statefulSetGVK,
+			userName:        testServiceAccountFQDN,
+			oldLabels:       managedLabels,
+			newLabels:       nil,
+			expectedAllowed: true,
+			expectedMessage: "update of managed resources by etcd-druid is allowed",
+			expectedCode:    http.StatusOK,
+		},
+		{
+			name:            "Should allow when protection labels are removed while component protection is disabled on the Etcd",
+			emptyObj:        &appsv1.StatefulSet{},
+			kind:            statefulSetGVK,
+			userName:        testUserName,
+			etcdAnnotations: map[string]string{druidv1alpha1.DisableEtcdComponentProtectionAnnotation: ""},
+			oldLabels:       managedLabels,
+			newLabels:       nil,
+			expectedAllowed: true,
+			expectedMessage: fmt.Sprintf("changes allowed, since Etcd %s has annotation %s", testEtcdName, druidv1alpha1.DisableEtcdComponentProtectionAnnotation),
+			expectedCode:    http.StatusOK,
+		},
+		{
+			name:            "Should allow when protection labels are added to an unmanaged resource",
+			emptyObj:        &appsv1.StatefulSet{},
+			kind:            statefulSetGVK,
+			userName:        testUserName,
+			oldLabels:       nil,
+			newLabels:       managedLabels,
+			expectedAllowed: true,
+			expectedMessage: "is not managed by druid, skipping validations",
+			expectedCode:    http.StatusOK,
+		},
+	}
+
+	t.Parallel()
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			g := NewWithT(t)
+			etcd := testutils.EtcdBuilderWithDefaults(testEtcdName, testNamespace).WithAnnotations(tc.etcdAnnotations).Build()
+			cl := testutils.CreateTestFakeClientWithSchemeForObjects(kubernetes.Scheme, nil, nil, nil, nil, []client.Object{etcd}, client.ObjectKey{Name: testEtcdName, Namespace: testNamespace})
+			handler := createHandler(g, cl, druidconfigv1alpha1.EtcdComponentProtectionWebhookConfiguration{
+				Enabled:               true,
+				ServiceAccountInfo:    &reconcilerServiceAccountInfo,
+				ExemptServiceAccounts: exemptServiceAccounts,
+			})
+
+			username := tc.userName
+			if tc.useEtcdServiceAccount {
+				username = fmt.Sprintf("system:serviceaccount:%s:%s", testNamespace, druidv1alpha1.GetServiceAccountName(etcd.ObjectMeta))
+			}
+
+			response := handler.Handle(context.Background(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Operation: admissionv1.Update,
+					UserInfo:  authenticationv1.UserInfo{Username: username},
+					Kind:      tc.kind,
+					Name:      testObjectName,
+					Namespace: testNamespace,
+					Object:    buildObjRawExtension(g, tc.emptyObj, nil, testObjectName, testNamespace, tc.newLabels, false),
+					OldObject: buildObjRawExtension(g, tc.emptyObj, nil, testObjectName, testNamespace, tc.oldLabels, false),
+				},
+			})
+
+			g.Expect(response.Allowed).To(Equal(tc.expectedAllowed))
+			g.Expect(response.Result.Message).To(ContainSubstring(tc.expectedMessage))
+			g.Expect(response.Result.Code).To(Equal(tc.expectedCode))
+		})
+	}
+}
+
 func TestHandleUpdate(t *testing.T) {
 	g := NewWithT(t)
 
