@@ -632,6 +632,8 @@ type SchedulingConstraints struct {
 // +kubebuilder:validation:XValidation:message="all backup.volumeMounts must reference a volume declared in spec.volumes",rule="!has(self.backup.volumeMounts) || self.backup.volumeMounts.all(vm, has(self.volumes) && self.volumes.exists(v, v.name == vm.name))"
 // +kubebuilder:validation:XValidation:message="etcd.spec.etcd.externallyManagedMembers.addresses length must equal to etcd.spec.replicas",rule="!has(self.etcd.externallyManagedMembers) || !has(self.etcd.externallyManagedMembers.addresses) || self.replicas == self.etcd.externallyManagedMembers.addresses.size()"
 // +kubebuilder:validation:XValidation:message="spec.externallyManagedMemberAddresses and spec.etcd.externallyManagedMembers cannot both be set",rule="!has(self.externallyManagedMemberAddresses) || !has(self.etcd.externallyManagedMembers)"
+// TODO(@CaptainIRS): Remove the externallyManagedMemberAddresses check from the runAsRoot rule below once the deprecated field is removed.
+// +kubebuilder:validation:XValidation:message="etcd.spec.runAsRoot can only be set to true when externally managed members are configured",rule="!has(self.runAsRoot) || !self.runAsRoot || has(self.etcd.externallyManagedMembers) || has(self.externallyManagedMemberAddresses)"
 type EtcdSpec struct {
 	// MemberNamePrefix defines the prefix for the name of each etcd cluster member. When set, the member name would be `<prefix>-<pod-name>`, otherwise it defaults to the `pod-name`.
 	// The combined length of the member-prefix, pod-name, and separator must not exceed 253 characters (DNS subdomain limit for lease names).

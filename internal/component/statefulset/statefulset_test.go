@@ -506,6 +506,7 @@ func TestSyncWhenNoSTSExists(t *testing.T) {
 			},
 			backupEnv: []corev1.EnvVar{
 				{Name: "CUSTOM_BR_VAR", Value: "br-value"},
+				{Name: common.EnvPodName, Value: "user-pod-name"},
 			},
 			backupVolumeMounts: []corev1.VolumeMount{
 				{Name: "custom-br-vol", MountPath: "/custom/br"},

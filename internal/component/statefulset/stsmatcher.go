@@ -376,17 +376,22 @@ func (s StatefulSetMatcher) matchEtcdContainerEnvVars() gomegatypes.GomegaMatche
 }
 
 func (s StatefulSetMatcher) matchBackupRestoreContainerEnvVars() gomegatypes.GomegaMatcher {
-	envMatchers := make([]gomegatypes.GomegaMatcher, 0, len(s.etcd.Spec.Backup.EnvVar)+1)
+	envMatchers := make([]gomegatypes.GomegaMatcher, 0, 1)
 	if druidv1alpha1.IsEndpointsDiscoveryEnabled(s.etcd) {
 		envMatchers = append(envMatchers, MatchFields(IgnoreExtras, Fields{
 			"Name":  Equal(common.EnvEndpoints),
 			"Value": Equal(filepath.Join(common.VolumeMountPathDynamicEndpoints, filepath.Base(s.etcd.Spec.Etcd.ExternallyManagedMembers.EndpointsDiscovery.EndpointsFilePath))),
 		}))
 	}
-	for _, ev := range s.etcd.Spec.Backup.EnvVar {
-		envMatchers = append(envMatchers, Equal(ev))
+	// User-specified env vars must come first, so that env vars set by druid take precedence on duplicate names.
+	userEnv := s.etcd.Spec.Backup.EnvVar
+	if len(userEnv) == 0 {
+		return ContainElements(envMatchers)
 	}
-	return ContainElements(envMatchers)
+	userEnvPrefix := WithTransform(func(env []corev1.EnvVar) []corev1.EnvVar {
+		return env[:min(len(userEnv), len(env))]
+	}, Equal(userEnv))
+	return And(userEnvPrefix, ContainElements(envMatchers))
 }
 
 func (s StatefulSetMatcher) matchEtcdPodSecurityContext() gomegatypes.GomegaMatcher {
