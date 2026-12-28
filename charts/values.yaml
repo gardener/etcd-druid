@@ -1,6 +1,6 @@
 image:
-  repository: europe-docker.pkg.dev/gardener-project/public/gardener/etcd-druid
-  tag: latest
+  repository: europe-docker.pkg.dev/gardener-project/snapshots/gardener/etcd-druid
+  tag: v0.40.0-dev-local
   imagePullPolicy: IfNotPresent
 replicas: 1
 resources:
@@ -59,7 +59,7 @@ operatorConfig:
     etcd:
       concurrentSyncs: 3
       enableEtcdSpecAutoReconcile: false
-      disableEtcdServiceAccountAutomount: false
+      disableEtcdServiceAccountAutomount: true
       etcdStatusSyncPeriod: 15s
       etcdMember:
         notReadyThreshold: 5m
