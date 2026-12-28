@@ -110,6 +110,14 @@ func (h *Handler) handleUpdate(req admission.Request, etcd *druidv1alpha1.Etcd, 
 		return admission.Allowed("update of managed resources by etcd-druid is allowed")
 	}
 
+	labelsChanged, err := h.decoder.HaveProtectionLabelsChanged(req)
+	if err != nil {
+		return admission.Errored(utils.DetermineStatusCode(err), err)
+	}
+	if labelsChanged {
+		return admission.Denied(fmt.Sprintf("changing labels %s and %s of managed resources is not allowed. Please consider disabling component protection by setting annotation `%s` on the parent Etcd resource", druidv1alpha1.LabelManagedByKey, druidv1alpha1.LabelPartOfKey, druidv1alpha1.DisableEtcdComponentProtectionAnnotation))
+	}
+
 	requestGK := utils.GetGroupKindFromRequest(req)
 
 	// Leases (member and snapshot) will be periodically updated by etcd members.

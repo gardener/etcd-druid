@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 
+	druidv1alpha1 "github.com/gardener/etcd-druid/api/core/v1alpha1"
 	druiderr "github.com/gardener/etcd-druid/internal/errors"
 
 	admissionv1 "k8s.io/api/admission/v1"
@@ -81,10 +82,31 @@ func (d *RequestDecoder) doDecodeRequestObjAsPartialObjectMeta(req admission.Req
 	if err != nil {
 		return nil, err
 	}
-	if req.Operation == admissionv1.Delete {
+
+	switch req.Operation {
+	case admissionv1.Delete, admissionv1.Update:
 		return meta.AsPartialObjectMetadata(oldObj), err
+	default:
+		return meta.AsPartialObjectMetadata(newObj), err
 	}
-	return meta.AsPartialObjectMetadata(newObj), err
+}
+
+// HaveProtectionLabelsChanged returns true if the request is an UPDATE which changes or removes
+// the managed-by or part-of label of the object.
+func (d *RequestDecoder) HaveProtectionLabelsChanged(req admission.Request) (bool, error) {
+	if req.Operation != admissionv1.Update || req.SubResource != "" {
+		return false, nil
+	}
+	oldObj, newObj, err := d.doDecodeRequestObjects(req)
+	if err != nil {
+		return false, err
+	}
+	for _, key := range []string{druidv1alpha1.LabelManagedByKey, druidv1alpha1.LabelPartOfKey} {
+		if oldObj.GetLabels()[key] != newObj.GetLabels()[key] {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (d *RequestDecoder) doDecodeRequestObjects(req admission.Request) (oldObj, newObj *unstructured.Unstructured, err error) {
