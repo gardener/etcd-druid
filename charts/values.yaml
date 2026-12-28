@@ -20,7 +20,8 @@ tolerations: [ ]
 topologySpreadConstraints: [ ]
 
 featureGates: {
-  UpgradeEtcdVersion: true
+  UpgradeEtcdVersion: true,
+  QuorumAwareUpdates: false
 }
 
 webhookPKI:
@@ -79,13 +80,16 @@ operatorConfig:
     etcdOpsTask:
       concurrentSyncs: 3
       requeueInterval: 15s
+    onDelete:
+      concurrentSyncs: 3
   webhooks:
     etcdComponentProtection:
       enabled: false
       exemptServiceAccounts:
         - system:serviceaccount:kube-system:generic-garbage-collector
   featureGates: {
-    UpgradeEtcdVersion: true
+    UpgradeEtcdVersion: true,
+    QuorumAwareUpdates: false
   }
   logConfiguration:
     logLevel: info
